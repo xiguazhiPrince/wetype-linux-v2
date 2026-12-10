@@ -9,6 +9,8 @@
 #define WMACHO_SEGNAME_CAP 17
 #define WMACHO_PAGEZERO_NAME "__PAGEZERO"
 #define WMACHO_DEFAULT_ARCH "x86_64"
+#define WMACHO_MAX_DYLIBS 128
+#define WMACHO_DYLIB_NAME_CAP 512
 
 /* 与 CLI 退出码一致。 */
 typedef enum {
@@ -16,7 +18,9 @@ typedef enum {
     WERR_USAGE = 2,
     WERR_INPUT = 3,
     WERR_ARCH = 4,
-    WERR_MAP = 5
+    WERR_MAP = 5,
+    WERR_BIND = 6,
+    WERR_TRAP = 7
 } werr;
 
 typedef struct {
@@ -29,6 +33,36 @@ typedef struct {
     uint32_t maxprot;
     uint32_t nsects;
 } wsegment;
+
+/* LC_DYLD_INFO / LC_DYLD_INFO_ONLY，偏移均相对切片起点。 */
+typedef struct {
+    bool present;
+    uint32_t rebase_off;
+    uint32_t rebase_size;
+    uint32_t bind_off;
+    uint32_t bind_size;
+    uint32_t weak_bind_off;
+    uint32_t weak_bind_size;
+    uint32_t lazy_bind_off;
+    uint32_t lazy_bind_size;
+    uint32_t export_off;
+    uint32_t export_size;
+} wdyld_info;
+
+/* LC_SYMTAB，偏移均相对切片起点。 */
+typedef struct {
+    bool present;
+    uint32_t symoff;
+    uint32_t nsyms;
+    uint32_t stroff;
+    uint32_t strsize;
+} wsymtab_info;
+
+/* 未定义（N_UNDF | N_EXT）符号名，已去重；由 macho_undefined_free 释放。 */
+typedef struct {
+    char **names;
+    size_t count;
+} wundefined_list;
 
 typedef struct {
     int fd;
@@ -43,6 +77,14 @@ typedef struct {
     bool is_fat;
     wsegment segments[WMACHO_MAX_SEGMENTS];
     size_t nsegments;
+    wdyld_info dyld_info;
+    wsymtab_info symtab;
+    /*
+     * 按加载命令顺序保存 dylib 路径，下标 0 对应序号 1。
+     * bind 指令里的库序号直接映射到这张表。
+     */
+    char dylibs[WMACHO_MAX_DYLIBS][WMACHO_DYLIB_NAME_CAP];
+    size_t ndylibs;
     uint64_t base; /* __TEXT.vmaddr */
     const char *arch_name;
 } wmacho;
@@ -63,5 +105,44 @@ void macho_close(wmacho *out);
  * 由 fat.c 调用；不负责架构匹配。
  */
 int macho_parse_thin_slice(wmacho *m, uint64_t slice_offset, uint64_t slice_size);
+
+/*
+ * 读取 LC_SYMTAB 中的未定义外部符号，按符号名去重。
+ * 返回 WERR_OK / WERR_INPUT。
+ */
+int macho_read_undefined(const wmacho *m, wundefined_list *out);
+void macho_undefined_free(wundefined_list *list);
+
+/* dyld info 指令流种类。 */
+enum {
+    WMACHO_BIND_BIND = 0,
+    WMACHO_BIND_WEAK = 1,
+    WMACHO_BIND_LAZY = 2
+};
+
+/*
+ * rebase 指令流回调。seg_index 是加载命令里的段下标（含 __PAGEZERO），
+ * seg_offset 是相对段起点的偏移。返回 0 继续，非 0 中止并作为 walk 结果。
+ */
+typedef int (*wmacho_rebase_cb)(void *ctx, uint32_t seg_index,
+                                uint64_t seg_offset);
+
+/*
+ * bind 指令流回调。dylib_ordinal：正数表示 dylib 序号，0 表示自身，
+ * -1/-2/-3 为 BIND_SPECIAL_DYLIB_*。weak_bind 流未显式设置序号时用 -3。
+ * symbol 指向指令流内部，仅在回调期间有效。
+ */
+typedef int (*wmacho_bind_cb)(void *ctx, int stream, uint32_t seg_index,
+                              uint64_t seg_offset, int dylib_ordinal,
+                              const char *symbol, uint32_t flags,
+                              int bind_type, int64_t addend);
+
+/*
+ * 走完 rebase 或某一条 bind 指令流。lazy_bind 由多个 DONE 分隔，
+ * 内部循环到流末尾；其余流遇到 DONE 结束。
+ * 返回 WERR_OK / WERR_BIND / WERR_INPUT。
+ */
+int macho_walk_rebase(const wmacho *m, wmacho_rebase_cb cb, void *ctx);
+int macho_walk_bind(const wmacho *m, int stream, wmacho_bind_cb cb, void *ctx);
 
 #endif /* WETYPE_MACHO_MACHO_H */

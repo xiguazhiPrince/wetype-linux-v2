@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "macho/macho.h"
+#include "shim/resolver.h"
 
 typedef struct {
     void *reservation;       /* mmap 预留区起点，未映射时为 NULL */
@@ -32,5 +33,57 @@ bool image_unmap(wimage *image);
 
 /* 把 VM_PROT_* 位转成 "r-x"/"rw-"/"r--" 形式，out 至少 4 字节。 */
 const char *image_prot_string(uint32_t initprot, char out[4]);
+
+/* S03：rebase 统计。 */
+typedef struct {
+    uint64_t rebases;              /* 走过的 rebase 槽位总数 */
+    uint64_t zero_pointers;        /* 原值为 0，跳过 */
+    uint64_t tagged_pointers;      /* 最高位带标记（掩掉后仍在映像内） */
+    uint64_t targets_outside_image;/* 高 63 位地址落在保留区之外 */
+    uint64_t slots_outside_segment;/* 槽位本身越出所属段 */
+} wrebase_stats;
+
+/*
+ * 应用 rebase：slide=0，只校验不修改。回调把每个槽位读出的指针
+ * 与 [base, base+reservation_size) 比较；最高位是 ld64 的标记位，
+ * 校验时先掩掉。
+ * 返回 WERR_OK / WERR_BIND。
+ */
+int image_rebase(const wimage *image, const wmacho *m,
+                 wrebase_stats *out);
+
+/* 绑定明细，供 --dump-binds 使用。 */
+typedef struct {
+    uint64_t addr;
+    const char *symbol;
+    int lib;
+    uint8_t kind;        /* 0=bind, 1=weak, 2=lazy */
+    uint8_t target_kind; /* 0=resolved, 1=trap, 2=zero */
+    uint64_t target;
+} wbind_record;
+
+typedef struct {
+    wbind_record *records;
+    size_t count;
+    size_t capacity;
+    uint64_t binds;
+    uint64_t weak_binds;
+    uint64_t lazy_binds;
+    uint64_t write_outside_image;
+    uint64_t skipped_slots;   /* 段内但不可写/负偏移的墓碑槽位 */
+    uint64_t resolved_slots;
+    uint64_t trap_slots;
+    uint64_t zero_slots;
+} wbind_stats;
+
+/*
+ * 按 bind → weak_bind → lazy_bind 的顺序急切绑定全部槽位。
+ * 每个槽位写入前校验目标段与范围；越界计入 write_outside_image。
+ * 返回 WERR_OK / WERR_BIND。
+ */
+int image_bind_all(const wimage *image, const wmacho *m,
+                   wresolver *resolver, wtrap_table *traps,
+                   wbind_stats *out);
+void image_bind_stats_free(wbind_stats *stats);
 
 #endif /* WETYPE_IMAGE_IMAGE_H */

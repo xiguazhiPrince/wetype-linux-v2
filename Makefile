@@ -11,7 +11,13 @@ WETYPE_SRCS := \
 	src/common/util.c \
 	src/macho/fat.c \
 	src/macho/loadcmd.c \
+	src/macho/symtab.c \
+	src/macho/dyldinfo.c \
 	src/image/map.c \
+	src/image/rebase.c \
+	src/image/bind.c \
+	src/shim/resolver.c \
+	src/shim/trap.c \
 	cli/main.c
 WETYPE_OBJS := $(patsubst %.c,build/obj/%.o,$(WETYPE_SRCS))
 WETYPE_DEPS := $(WETYPE_OBJS:.o=.d)
@@ -24,7 +30,7 @@ wetype: build/wetype
 
 build/wetype: $(WETYPE_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(WETYPE_CFLAGS) $(LDFLAGS) -o $@ $(WETYPE_OBJS)
+	$(CC) $(WETYPE_CFLAGS) $(LDFLAGS) -rdynamic -o $@ $(WETYPE_OBJS) -ldl
 
 build/obj/%.o: %.c
 	@mkdir -p $(dir $@)

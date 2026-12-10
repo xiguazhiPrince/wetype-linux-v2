@@ -14,8 +14,17 @@
 #define MH_CIGAM_32 0xcefaedfeu
 
 #define LC_SEGMENT_64 0x19u
+#define LC_SYMTAB 0x02u
+#define LC_LOAD_DYLIB 0x0cu
+#define LC_LOAD_WEAK_DYLIB 0x80000018u
+#define LC_REEXPORT_DYLIB 0x8000001fu
+#define LC_LOAD_UPWARD_DYLIB 0x80000023u
+#define LC_DYLD_INFO 0x22u
+#define LC_DYLD_INFO_ONLY 0x80000022u
 #define SEGMENT_COMMAND_64_SIZE 72u
 #define SECTION_64_SIZE 80u
+#define SYMTAB_COMMAND_SIZE 24u
+#define DYLD_INFO_COMMAND_SIZE 48u
 #define MAX_LOAD_COMMANDS 10000u
 #define MAX_SIZEOFCMDS (16u * 1024u * 1024u)
 
@@ -55,6 +64,54 @@ static int fail_parse(const wmacho *m, const char *detail)
     wlog_error("phase=parse slice_offset=%" PRIu64 " detail=\"%s\"",
                m->slice_offset, detail);
     return WERR_INPUT;
+}
+
+static bool range_in_slice(uint64_t offset, uint64_t size, uint64_t slice_size)
+{
+    uint64_t end;
+
+    return util_u64_add(offset, size, &end) && end <= slice_size;
+}
+
+static bool is_dylib_command(uint32_t cmd)
+{
+    return cmd == LC_LOAD_DYLIB || cmd == LC_LOAD_WEAK_DYLIB
+        || cmd == LC_REEXPORT_DYLIB || cmd == LC_LOAD_UPWARD_DYLIB;
+}
+
+static const char *parse_dylib_path(wmacho *m, const uint8_t *cmds,
+                                    size_t pos, uint32_t cmdsize)
+{
+    uint32_t nameoff;
+    const char *start;
+    const char *nul;
+    size_t length;
+    char *dest;
+
+    if (cmdsize < 24) {
+        return "dylib load command is too short";
+    }
+    nameoff = util_u32le(cmds + pos + 8);
+    if (nameoff < 24 || nameoff >= cmdsize) {
+        return "dylib path offset is outside the load command";
+    }
+    start = (const char *)(cmds + pos + nameoff);
+    nul = memchr(start, '\0', (size_t)(cmdsize - nameoff));
+    if (nul == NULL) {
+        return "dylib path is not NUL terminated";
+    }
+    length = (size_t)(nul - start);
+    if (length >= WMACHO_DYLIB_NAME_CAP) {
+        return "dylib path is too long";
+    }
+    if (m->ndylibs >= WMACHO_MAX_DYLIBS) {
+        return "too many dylib load commands";
+    }
+    dest = m->dylibs[m->ndylibs];
+    memcpy(dest, start, length);
+    dest[length] = '\0';
+    m->ndylibs++;
+    return NULL;
 }
 
 int macho_parse_thin_slice(wmacho *m, uint64_t slice_offset, uint64_t slice_size)
@@ -112,6 +169,9 @@ int macho_parse_thin_slice(wmacho *m, uint64_t slice_offset, uint64_t slice_size
     ncmds = util_u32le(header + 16);
     sizeofcmds = util_u32le(header + 20);
     m->nsegments = 0;
+    memset(&m->dyld_info, 0, sizeof(m->dyld_info));
+    memset(&m->symtab, 0, sizeof(m->symtab));
+    m->ndylibs = 0;
 
     if (ncmds == 0 || ncmds > MAX_LOAD_COMMANDS) {
         return fail_parse(m, "invalid load command count");
@@ -201,6 +261,75 @@ int macho_parse_thin_slice(wmacho *m, uint64_t slice_offset, uint64_t slice_size
                 goto parse_fail;
             }
             m->nsegments++;
+        } else if (cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) {
+            const uint8_t *body = cmds + pos;
+
+            if (cmdsize < DYLD_INFO_COMMAND_SIZE) {
+                detail = "LC_DYLD_INFO command is too short";
+                goto parse_fail;
+            }
+            if (m->dyld_info.present) {
+                detail = "duplicate LC_DYLD_INFO command";
+                goto parse_fail;
+            }
+            m->dyld_info.present = true;
+            m->dyld_info.rebase_off = util_u32le(body + 8);
+            m->dyld_info.rebase_size = util_u32le(body + 12);
+            m->dyld_info.bind_off = util_u32le(body + 16);
+            m->dyld_info.bind_size = util_u32le(body + 20);
+            m->dyld_info.weak_bind_off = util_u32le(body + 24);
+            m->dyld_info.weak_bind_size = util_u32le(body + 28);
+            m->dyld_info.lazy_bind_off = util_u32le(body + 32);
+            m->dyld_info.lazy_bind_size = util_u32le(body + 36);
+            m->dyld_info.export_off = util_u32le(body + 40);
+            m->dyld_info.export_size = util_u32le(body + 44);
+            if (!range_in_slice(m->dyld_info.rebase_off,
+                                m->dyld_info.rebase_size, slice_size)
+                || !range_in_slice(m->dyld_info.bind_off,
+                                   m->dyld_info.bind_size, slice_size)
+                || !range_in_slice(m->dyld_info.weak_bind_off,
+                                   m->dyld_info.weak_bind_size, slice_size)
+                || !range_in_slice(m->dyld_info.lazy_bind_off,
+                                   m->dyld_info.lazy_bind_size, slice_size)
+                || !range_in_slice(m->dyld_info.export_off,
+                                   m->dyld_info.export_size, slice_size)) {
+                detail = "dyld info range is outside the slice";
+                goto parse_fail;
+            }
+        } else if (cmd == LC_SYMTAB) {
+            const uint8_t *body = cmds + pos;
+            uint64_t symbols_size;
+            uint64_t symbol_end;
+
+            if (cmdsize < SYMTAB_COMMAND_SIZE) {
+                detail = "LC_SYMTAB command is too short";
+                goto parse_fail;
+            }
+            if (m->symtab.present) {
+                detail = "duplicate LC_SYMTAB command";
+                goto parse_fail;
+            }
+            m->symtab.present = true;
+            m->symtab.symoff = util_u32le(body + 8);
+            m->symtab.nsyms = util_u32le(body + 12);
+            m->symtab.stroff = util_u32le(body + 16);
+            m->symtab.strsize = util_u32le(body + 20);
+            if (!util_u64_mul(m->symtab.nsyms, 16, &symbols_size)
+                || !util_u64_add(m->symtab.symoff, symbols_size,
+                                 &symbol_end)
+                || symbol_end > slice_size
+                || !range_in_slice(m->symtab.stroff, m->symtab.strsize,
+                                   slice_size)) {
+                detail = "symbol table range is outside the slice";
+                goto parse_fail;
+            }
+        } else if (is_dylib_command(cmd)) {
+            const char *dylib_error = parse_dylib_path(m, cmds, pos, cmdsize);
+
+            if (dylib_error != NULL) {
+                detail = dylib_error;
+                goto parse_fail;
+            }
         }
         pos += cmdsize;
     }
