@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct {
@@ -50,7 +51,8 @@ typedef enum {
     CMD_CALL,
     CMD_INIT,
     CMD_TYPE,
-    CMD_RUNTIME_REPORT
+    CMD_RUNTIME_REPORT,
+    CMD_DICTS
 } wcommand;
 
 static void print_usage(FILE *stream)
@@ -74,6 +76,8 @@ static void print_usage(FILE *stream)
         "              [--engine-dir DIR] [--dict-dir DIR]\n"
         "              [--load-all] [--no-dicts] [--dump-events]\n"
         "  wetype runtime-report --app <WeType.app> [--json] [--verbose]\n"
+        "              [--engine-dir DIR]\n"
+        "  wetype dicts --app <WeType.app> [--json] [--verbose]\n"
         "              [--engine-dir DIR]\n"
         "  wetype --help\n"
         "\n"
@@ -1049,7 +1053,394 @@ static int run_runtime_report(const options *opt)
     rc = WERR_OK;
 
 done:
-    prepared_free(&prep);
+    /*
+     * 不在这里 prepared_free：config_dict 之后引擎的 async worker 线程
+     * 仍在跑，munmap 镜像会让它们踩到已解除映射的代码（strace 下稳定
+     * 复现 SIGSEGV）。进程马上 _exit，交给内核回收即可。
+     */
+    fflush(NULL);
+    _exit(rc);
+}
+
+/* ------------------------------------------------------------------ */
+/* dicts：按 index.json 全量装载词典并输出清单（不建会话）             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char name[256];
+    int32_t type;
+    int32_t dict_type;
+    bool is_cell;
+} index_dict;
+
+static char *read_whole_file(const char *path, size_t *out_size)
+{
+    FILE *file;
+    long size;
+    char *buffer;
+    size_t read_size;
+
+    file = fopen(path, "rb");
+    if (file == NULL) {
+        return NULL;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    size = ftell(file);
+    if (size <= 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    buffer = malloc((size_t)size + 1);
+    if (buffer == NULL) {
+        fclose(file);
+        return NULL;
+    }
+    read_size = fread(buffer, 1, (size_t)size, file);
+    fclose(file);
+    buffer[read_size] = '\0';
+    *out_size = read_size;
+    return buffer;
+}
+
+static bool index_string_field(const char *begin, const char *end,
+                               const char *key, char *out, size_t out_size)
+{
+    const char *p = begin;
+    size_t key_len = strlen(key);
+
+    while (p < end) {
+        const char *hit = strstr(p, key);
+        const char *quote;
+        const char *close;
+        size_t len;
+
+        if (hit == NULL || hit + key_len > end) {
+            return false;
+        }
+        quote = strchr(hit + key_len, '"');
+        if (quote == NULL || quote >= end) {
+            return false;
+        }
+        close = strchr(quote + 1, '"');
+        if (close == NULL || close >= end) {
+            return false;
+        }
+        len = (size_t)(close - quote - 1);
+        if (len >= out_size) {
+            len = out_size - 1;
+        }
+        memcpy(out, quote + 1, len);
+        out[len] = '\0';
+        return true;
+    }
+    return false;
+}
+
+static bool index_int_field(const char *begin, const char *end,
+                            const char *key, int32_t *out)
+{
+    const char *hit = strstr(begin, key);
+    const char *colon;
+    char *number_end = NULL;
+    long value;
+
+    if (hit == NULL || hit + strlen(key) > end) {
+        return false;
+    }
+    colon = strchr(hit + strlen(key), ':');
+    if (colon == NULL || colon >= end) {
+        return false;
+    }
+    value = strtol(colon + 1, &number_end, 0);
+    if (number_end == colon + 1) {
+        return false;
+    }
+    *out = (int32_t)value;
+    return true;
+}
+
+static bool index_bool_field(const char *begin, const char *end,
+                             const char *key, bool *out)
+{
+    const char *hit = strstr(begin, key);
+    const char *colon;
+
+    if (hit == NULL || hit + strlen(key) > end) {
+        return false;
+    }
+    colon = strchr(hit + strlen(key), ':');
+    if (colon == NULL || colon >= end) {
+        return false;
+    }
+    *out = strncmp(colon + 1, " true", 5) == 0
+           || strncmp(colon + 1, "true", 4) == 0;
+    return true;
+}
+
+static size_t parse_index_json(const char *path, index_dict *out, size_t max)
+{
+    size_t size = 0;
+    char *buffer = read_whole_file(path, &size);
+    char *p;
+    size_t count = 0;
+
+    if (buffer == NULL) {
+        return 0;
+    }
+    p = buffer;
+    while (count < max && p != NULL && *p != '\0') {
+        char *begin = strchr(p, '{');
+        char *end;
+        index_dict entry;
+
+        if (begin == NULL) {
+            break;
+        }
+        end = strchr(begin, '}');
+        if (end == NULL) {
+            break;
+        }
+        memset(&entry, 0, sizeof(entry));
+        if (index_string_field(begin, end, "\"name\"", entry.name,
+                               sizeof(entry.name))
+            && index_int_field(begin, end, "\"type\"", &entry.type)
+            && index_int_field(begin, end, "\"dict_type\"",
+                               &entry.dict_type)
+            && index_bool_field(begin, end, "\"is_cell\"", &entry.is_cell)) {
+            out[count++] = entry;
+        }
+        p = end + 1;
+    }
+    free(buffer);
+    return count;
+}
+
+/*
+ * 已知 type → DictManager kind 的映射。来自 S06b 的 Add 打点实测：
+ *   bwcnmac 0x10000→0、bwcnenmac 0x10001→1、bccn 0x10002→2、
+ *   bwcjpmac 0x1000a→10、ckvdmac 0x10056→86、editpinyin 0x10059→89。
+ * 其余（md/mdltrpc/nlrgpt2/prism/mpd 等）是模型资源，统一报 "model"。
+ */
+static bool dict_kind_of(const char *name, int32_t type, int32_t *kind)
+{
+    (void)name;
+    switch (type) {
+    case 0x10000:
+        *kind = 0;
+        return true;
+    case 0x10001:
+        *kind = 1;
+        return true;
+    case 0x10002:
+        *kind = 2;
+        return true;
+    case 0x1000a:
+        *kind = 10;
+        return true;
+    case 0x10056:
+        *kind = 86;
+        return true;
+    case 0x10059:
+        *kind = 89;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static int run_dicts(const options *opt)
+{
+    prepared_image prep;
+    wengine_init_result init_result;
+    wsession_api api;
+    wsession_dict_entry entries[64];
+    char paths[64][4096];
+    index_dict index_entries[64];
+    size_t loaded_from[64];
+    size_t index_count;
+    size_t entry_count = 0;
+    char dict_dir[4096];
+    char engine_path[4096];
+    char user_dict[4096];
+    char index_path[4096];
+    size_t i;
+    int ret = 0;
+    int rc;
+
+    prepared_init(&prep);
+    rc = prepared_open(&prep, opt);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+    if (opt->engine_dir != NULL && opt->engine_dir[0] != '\0') {
+        snprintf(engine_path, sizeof(engine_path), "%s", opt->engine_dir);
+    } else if (!wtype_default_engine_dir(engine_path, sizeof(engine_path))) {
+        wlog_error("phase=dicts detail=\"cannot determine engine dir\"");
+        rc = WERR_INPUT;
+        goto done;
+    }
+    if (snprintf(user_dict, sizeof(user_dict), "%s/user_dict",
+                 engine_path) <= 0
+        || strlen(user_dict) >= sizeof(user_dict) - 1) {
+        wlog_error("phase=dicts detail=\"user_dict 路径过长\"");
+        rc = WERR_INPUT;
+        goto done;
+    }
+    if (mkdir(user_dict, 0775) != 0 && errno != EEXIST) {
+        int saved = errno;
+
+        wlog_error("phase=dicts path=\"%s\" errno=%d detail=\"%s\"",
+                   user_dict, saved, strerror(saved));
+        rc = WERR_INPUT;
+        goto done;
+    }
+    if (!wtype_locate_dict_dir(opt->app, opt->dict_dir, dict_dir,
+                               sizeof(dict_dir))) {
+        wlog_error("phase=dicts detail=\"cannot locate imeData.bundle\"");
+        rc = WERR_INPUT;
+        goto done;
+    }
+    if (snprintf(index_path, sizeof(index_path), "%s/index.json", dict_dir)
+            <= 0
+        || strlen(index_path) >= sizeof(index_path) - 1) {
+        wlog_error("phase=dicts detail=\"index.json 路径过长\"");
+        rc = WERR_INPUT;
+        goto done;
+    }
+    index_count = parse_index_json(index_path, index_entries,
+                                   sizeof(index_entries)
+                                       / sizeof(index_entries[0]));
+    if (index_count == 0) {
+        wlog_error("phase=dicts path=\"%s\" detail=\"index.json 解析为空\"",
+                   index_path);
+        rc = WERR_INPUT;
+        goto done;
+    }
+
+    rc = wengine_initialize(&prep.macho, engine_path, &init_result);
+    if (rc == WERR_CALL) {
+        const wcall_fault *fault = wcall_last_fault();
+
+        fprintf(stderr, "SIGNAL sig=%d addr=0x%" PRIx64 " pc=0x%" PRIx64
+                "\n", fault->sig, fault->addr, fault->pc);
+    }
+    if (rc != WERR_OK) {
+        goto done;
+    }
+    rc = wtype_patch_log_appender();
+    if (rc != WERR_OK) {
+        wlog_error("phase=dicts step=log_appender rc=%d", rc);
+        goto done;
+    }
+    memset(&api, 0, sizeof(api));
+    rc = wsession_api_resolve(&prep.macho, &api);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+
+    for (i = 0; i < index_count && entry_count < 64; i++) {
+        struct stat st;
+
+        if (index_entries[i].is_cell
+            || strcmp(index_entries[i].name, "mdltrpc.bin") == 0) {
+            continue;
+        }
+        snprintf(paths[entry_count], sizeof(paths[0]), "%s/%s", dict_dir,
+                 index_entries[i].name);
+        if (stat(paths[entry_count], &st) != 0
+            || !S_ISREG(st.st_mode)) {
+            wlog_warn("phase=dicts dict=\"%s\" detail=\"文件不存在，跳过\"",
+                      paths[entry_count]);
+            continue;
+        }
+        entries[entry_count].fd_or_null = 0;
+        entries[entry_count].path = paths[entry_count];
+        entries[entry_count].id = index_entries[i].type;
+        entries[entry_count].dict_type = index_entries[i].dict_type;
+        loaded_from[entry_count] = i;
+        wlog_info("phase=dicts dict=\"%s\" type=0x%x dict_type=%d",
+                  paths[entry_count], (unsigned)index_entries[i].type,
+                  index_entries[i].dict_type);
+        entry_count++;
+    }
+    if (entry_count == 0) {
+        wlog_error("phase=dicts detail=\"没有可装载的词典\"");
+        rc = WERR_INPUT;
+        goto done;
+    }
+    rc = wsession_config_dicts(&prep.macho, &api, entries, entry_count,
+                               user_dict, &ret);
+    if (rc != WERR_OK) {
+        if (rc == WERR_CALL) {
+            const wcall_fault *fault = wcall_last_fault();
+
+            fprintf(stderr, "SIGNAL sig=%d addr=0x%" PRIx64 " pc=0x%"
+                    PRIx64 " phase=config_dict\n", fault->sig, fault->addr,
+                    fault->pc);
+        }
+        wlog_error("phase=dicts step=config_dict rc=%d", rc);
+        goto done;
+    }
+    wlog_info("phase=dicts count=%zu ret=%d dir=\"%s\"", entry_count, ret,
+              dict_dir);
+
+    if (opt->json) {
+        printf("{\"count\":%zu,\"loaded\":[", entry_count);
+        for (i = 0; i < entry_count; i++) {
+            int32_t kind;
+
+            if (i > 0) {
+                fputc(',', stdout);
+            }
+            fputs("{\"name\":", stdout);
+            json_string(stdout, index_entries[loaded_from[i]].name);
+            printf(",\"type\":\"0x%x\",\"kind\":", (unsigned)entries[i].id);
+            if (dict_kind_of(index_entries[loaded_from[i]].name, entries[i].id,
+                             &kind)) {
+                printf("%d", (int)kind);
+            } else {
+                json_string(stdout, "model");
+            }
+            fputc('}', stdout);
+        }
+        printf("],\"user_dict\":");
+        json_string(stdout, user_dict);
+        fputs(",\"network\":\"denied\"}\n", stdout);
+    } else {
+        printf("loaded %zu dicts from %s\n", entry_count, dict_dir);
+        for (i = 0; i < entry_count; i++) {
+            int32_t kind;
+
+            printf("  %-28s type=0x%x kind=", entries[i].path
+                   + strlen(dict_dir) + 1, (unsigned)entries[i].id);
+            if (dict_kind_of(index_entries[loaded_from[i]].name, entries[i].id,
+                             &kind)) {
+                printf("%d\n", (int)kind);
+            } else {
+                fputs("model\n", stdout);
+            }
+        }
+        printf("user_dict: %s\nnetwork: denied\n", user_dict);
+    }
+    if (fflush(stdout) != 0) {
+        int saved = errno;
+
+        wlog_error("phase=dicts fd=stdout errno=%d detail=\"%s\"", saved,
+                   strerror(saved));
+        rc = WERR_RESULT;
+        goto done;
+    }
+    rc = WERR_OK;
+
+done:
+    /*
+     * 不在这里 prepared_free：config_dict 之后引擎的 async worker 线程
+     * 仍在跑，munmap 镜像会让它们踩到已解除映射的代码（strace 下稳定
+     * 复现 SIGSEGV）。进程马上 _exit，交给内核回收即可。
+     */
     fflush(NULL);
     _exit(rc);
 }
@@ -1245,7 +1636,11 @@ static int run_type(const options *opt)
     rc = WERR_OK;
 
 done:
-    prepared_free(&prep);
+    /*
+     * 不在这里 prepared_free：config_dict 之后引擎的 async worker 线程
+     * 仍在跑，munmap 镜像会让它们踩到已解除映射的代码（strace 下稳定
+     * 复现 SIGSEGV）。进程马上 _exit，交给内核回收即可。
+     */
     fflush(NULL);
     _exit(rc);
 }
@@ -1277,6 +1672,8 @@ int main(int argc, char **argv)
         command = CMD_TYPE;
     } else if (strcmp(argv[1], "runtime-report") == 0) {
         command = CMD_RUNTIME_REPORT;
+    } else if (strcmp(argv[1], "dicts") == 0) {
+        command = CMD_DICTS;
     } else {
         wlog_error("phase=args subcommand=\"%s\" detail=\"unknown subcommand\"",
                    argv[1]);
@@ -1298,7 +1695,8 @@ int main(int argc, char **argv)
             print_usage(stderr);
             return WERR_USAGE;
         }
-    } else if (command == CMD_INIT || command == CMD_RUNTIME_REPORT) {
+    } else if (command == CMD_INIT || command == CMD_RUNTIME_REPORT
+               || command == CMD_DICTS) {
         if (opt.symbol != NULL) {
             wlog_error("phase=args arg=\"%s\""
                        " detail=\"该子命令不接受位置参数\"",
@@ -1374,6 +1772,8 @@ int main(int argc, char **argv)
         return run_type(&opt);
     case CMD_RUNTIME_REPORT:
         return run_runtime_report(&opt);
+    case CMD_DICTS:
+        return run_dicts(&opt);
     default:
         return run_init(&opt);
     }

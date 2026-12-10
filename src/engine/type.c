@@ -107,8 +107,9 @@ bool wtype_locate_dict_dir(const char *app, const char *explicit_dir,
 
 typedef struct {
     const char *name;
-    int32_t type;
-    bool core; /* 拼音候选闭环所需的最小集合 */
+    int32_t type;      /* index.json 的 type */
+    int32_t dict_type; /* index.json 的 dict_type，add_cell_dict 的第二个参数 */
+    bool core;         /* 拼音候选闭环所需的最小集合 */
 } wtype_dict;
 
 /*
@@ -117,30 +118,36 @@ typedef struct {
  * 主词库 + 简拼 + 语言模型 + 两个 cell dict。
  */
 static const wtype_dict g_dicts[] = {
-    { "cell_dict.hf.zh", 0x00000, true },
-    { "cell_dict.sc.zh", 0x00000, true },
-    { "bwcnmac.bin", 0x10000, true },
-    { "bwcjpmac_jianpin.bin", 0x1000a, true },
-    { "bwcnenmac.bin", 0x10001, true },
-    { "lmcnmac.bin", 0x20000, true },
-    /*
-     * hpmac_base.bin = HyperParams（dict_type=6）。ConfigDicts 收尾时
-     * 要求 new_resources->hyper_params_ 非空，官方 App 的词典配置里
-     * 一定带这一项；缺它会抛 "no hyper_params_ "。
-     */
-    { "hpmac_base.bin", 0x40000, true },
-    { "md.bin", 0x40001, false },
-    { "bwcnmacv8.bin", 0x1002d, false },
-    { "ln2py.bin", 0x1000b, false },
-    { "wsd.bin", 0x1000d, false },
-    { "prism_v2.bin", 0x1002a, false },
-    { "stt.bin", 0x10024, false },
-    { "bccn.bin", 0x10002, false },
-    { "pcc.bin", 0x1001d, false },
-    { "sepd.bin", 0x10023, false },
-    { "editpinyin.bin", 0x10059, false },
-    { "noun_tag_dict.bin", 0x1002c, false },
-    { "mdltrpc.bin", 0x40005, false },
+    { "mdltrpc.bin", 0x40005, 0, false },
+    { "tts.bin", 0x10025, 0, false },
+    { "ln2py.bin", 0x1000b, 0, false },
+    { "wsd.bin", 0x1000d, 0, false },
+    { "prism_v2.bin", 0x1002a, 0, false },
+    { "bwcnenmac.bin", 0x10001, 0, true },
+    { "md.bin", 0x40001, 0, false },
+    { "stt.bin", 0x10024, 0, false },
+    { "swbdnc.bin", 0x80003, 3, false },
+    { "bwcnmacv8.bin", 0x1002d, 0, false },
+    { "cell_dict.sc.zh", 0x00000, 1, false },
+    { "swbd86.bin", 0x80003, 3, false },
+    { "ckvdmac.bin", 0x10056, 4, false },
+    { "hpmac_base.bin", 0x40000, 6, true },
+    { "mpd_e2e.bin", 0x10049, 5, false },
+    { "nlrgpt2_nnlm.bin", 0x10015, 8, true },
+    { "bccn.bin", 0x10002, 0, true },
+    { "wwkvc2e.bin", 0x1001e, 0, false },
+    { "bwcjpmac_jianpin.bin", 0x1000a, 9, true },
+    { "decgnr.bin", 0x10062, 5, false },
+    { "cell_dict.hf.zh", 0x00000, 1, false },
+    { "swbd98.bin", 0x80003, 3, false },
+    { "lmcnmac.bin", 0x20000, 0, true },
+    { "pcc.bin", 0x1001d, 0, false },
+    { "editpinyin.bin", 0x10059, 0, false },
+    { "noun_tag_dict.bin", 0x1002c, 0, false },
+    { "wkvc2e.pc.bin", 0x10011, 0, false },
+    { "sepd.bin", 0x10023, 0, false },
+    { "slwd_pc_second_level.bin", 0x1000f, 7, false },
+    { "bwcnmac.bin", 0x10000, 0, true },
 };
 
 static int load_dicts(const wmacho *macho, const wsession_api *api,
@@ -148,6 +155,8 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
                       bool load_all)
 {
     wsession_dict_entry entries[32];
+    char cell_paths[8][4096];
+    size_t cell_count = 0;
     size_t entry_count = 0;
     size_t i;
     int ret = 0;
@@ -158,7 +167,26 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
         char path[4096];
 
         if (!load_all && !g_dicts[i].core) {
-            continue;
+            const char *test = getenv("WETYPE_TEST_DICT");
+            bool wanted = false;
+
+            while (test != NULL && *test != '\0') {
+                const char *comma = strchr(test, ',');
+                size_t len = comma != NULL ? (size_t)(comma - test)
+                                           : strlen(test);
+
+                if (len > 0 && strncmp(g_dicts[i].name, test, len) == 0) {
+                    wanted = true;
+                    break;
+                }
+                if (comma == NULL) {
+                    break;
+                }
+                test = comma + 1;
+            }
+            if (!wanted) {
+                continue;
+            }
         }
         /*
          * cell_dict.*.zh 在 index.json 里 type=0、is_cell=true。ConfigDicts
@@ -166,6 +194,13 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
          * cell 词典走 add_cell_dict 的路径，不放进 ConfigDicts。
          */
         if (g_dicts[i].type == 0 && !load_all) {
+            if (cell_count < 8
+                && snprintf(cell_paths[cell_count],
+                            sizeof(cell_paths[0]), "%s/%s", dict_dir,
+                            g_dicts[i].name) > 0
+                && is_regular(cell_paths[cell_count])) {
+                cell_count++;
+            }
             continue;
         }
         if (snprintf(path, sizeof(path), "%s/%s", dict_dir,
@@ -190,6 +225,7 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
         entries[entry_count].fd_or_null = 0;
         entries[entry_count].path = strdup(path);
         entries[entry_count].id = g_dicts[i].type;
+        entries[entry_count].dict_type = g_dicts[i].dict_type;
         if (entries[entry_count].path == NULL) {
             wlog_error("phase=type detail=\"strdup 失败\"");
             return WERR_INPUT;
@@ -213,6 +249,58 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
     }
     wlog_info("phase=type config_dicts=%zu ret=%d dir=\"%s\"", entry_count,
               ret, dict_dir);
+    /*
+     * 官方 App 对每个资源文件都调一次
+     * wxime_add_cell_dict(path, dict_type, 0)：dict_type 是 index.json 的
+     * 字段（0/1/3/4/5/6/7/8/9），也是 ConcatDictMgr 里的 label。
+     * WETYPE_ADD_DTS=7,8 只加指定 label，便于逐步验证。
+     */
+    {
+        const char *dts = getenv("WETYPE_ADD_DTS");
+        size_t dict_index;
+
+        for (dict_index = 0;
+             dts != NULL && *dts != '\0'
+             && dict_index < sizeof(g_dicts) / sizeof(g_dicts[0]);
+             dict_index++) {
+            char path[4096];
+            const char *scan = dts;
+            bool wanted = false;
+            int cell_ret = 0;
+            int cell_rc;
+
+            while (*scan != '\0') {
+                char *end = NULL;
+                long wanted_type = strtol(scan, &end, 0);
+
+                if (end == scan) {
+                    break;
+                }
+                if (wanted_type == g_dicts[dict_index].dict_type) {
+                    wanted = true;
+                    break;
+                }
+                scan = end;
+                while (*scan == ',' || *scan == ' ') {
+                    scan++;
+                }
+            }
+            if (!wanted) {
+                continue;
+            }
+            if (snprintf(path, sizeof(path), "%s/%s", dict_dir,
+                         g_dicts[dict_index].name) <= 0
+                || !is_regular(path)) {
+                continue;
+            }
+            cell_rc = wsession_add_cell_dict(macho, api, path,
+                                             g_dicts[dict_index].dict_type,
+                                             &cell_ret);
+            wlog_info("phase=type add_cell_dict path=\"%s\" dict_type=%d"
+                      " rc=%d ret=%d", path,
+                      g_dicts[dict_index].dict_type, cell_rc, cell_ret);
+        }
+    }
     /*
      * 返回值非 0 常见于“某些可选词典没有加载成功”（例如用户词典路径为
      * 空、NNLM 超参缺失）。核心词典已经进入资源表，这里不把它当致命

@@ -167,8 +167,8 @@ int wsession_add_cell_dict(const wmacho *macho, const wsession_api *api,
 typedef struct {
     uint64_t fd_or_null; /* 0x00 文件模式填 0 */
     const char *path;    /* 0x08 */
-    int32_t id;          /* 0x10 */
-    uint8_t reserved[4];
+    int32_t id;          /* 0x10 index.json 的 type */
+    int32_t dict_type;   /* 0x14 index.json 的 dict_type */
 } wsession_dict_entry;
 
 _Static_assert(sizeof(wsession_dict_entry) == 0x18,

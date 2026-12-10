@@ -13,7 +13,8 @@
 | S04 | 调用官方导出函数（`wetype call`） | 完成 |
 | S05 | 引擎初始化（`wetype init`） | 完成 |
 | S06 | 运行时适配（libc++16、诊断、断网） | 完成 |
-| S06b | 会话构造与候选（`wetype type`） | 进行中 |
+| S06b | 词典装载（`wetype dicts`） | 完成 |
+| S06c | 会话构造与候选（`wetype type`） | 进行中 |
 | S07+ | fcitx5 前端、联网 | 待开始 |
 
 ## 重要约束

@@ -219,6 +219,39 @@ static FILE *g_stdoutp;
 /* ------------------------------------------------------------------ */
 
 /*
+ * Darwin 的 TLV thunk 必须保留除 rax 外的所有寄存器：引擎机器码在
+ * 两次 thunk 调用之间把 rcx 当活值用（0x10121179e 的 add 0x48(%rcx)），
+ * C 实现会破坏 rcx/rdx/rsi/rdi/r8-r11，表现为把循环变量 3/0x4e/0x140
+ * 当指针。这里用 naked 包装：保存 8 个 caller-saved 寄存器 + 对齐，
+ * 调 C 实现，再原样恢复。
+ */
+__attribute__((naked)) void *wshim_tlv_bootstrap(
+    void *descriptor __attribute__((unused)))
+{
+    __asm__ volatile(
+        "push %rcx\n\t"
+        "push %rdx\n\t"
+        "push %rsi\n\t"
+        "push %rdi\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "push %r10\n\t"
+        "push %r11\n\t"
+        "sub $8, %rsp\n\t"
+        "call wtype_tlv_bootstrap_impl\n\t"
+        "add $8, %rsp\n\t"
+        "pop %r11\n\t"
+        "pop %r10\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %rdi\n\t"
+        "pop %rsi\n\t"
+        "pop %rdx\n\t"
+        "pop %rcx\n\t"
+        "ret\n\t");
+}
+
+/*
  * Darwin x86_64 的 TLV descriptor：
  *   +0x00 void *thunk   （未解析时绑定到 __tlv_bootstrap）
  *   +0x08 uint64 key    （dyld 内部使用）
@@ -237,10 +270,15 @@ typedef struct {
     void *block;
 } wshim_tlv_slot;
 
-static wshim_tlv_slot g_tlv_slots[WSHIM_TLV_MAX];
-static size_t g_tlv_count;
+/*
+ * TLV 必须按线程隔离：引擎的 async 线程池会在 worker 线程里访问同一批
+ * descriptor，用全局块会让不同线程的 TLS 变量互相覆盖（实测 ckvdmac
+ * 加载时 schedule 读到 0x4e 这种别的线程写入的值）。
+ */
+static __thread wshim_tlv_slot g_tlv_slots[WSHIM_TLV_MAX];
+static __thread size_t g_tlv_count;
 
-void *wshim_tlv_bootstrap(void *descriptor)
+void *wtype_tlv_bootstrap_impl(void *descriptor)
 {
     uint64_t key = 0;
     uint64_t offset = 0;
@@ -271,7 +309,7 @@ void *wshim_tlv_bootstrap(void *descriptor)
         }
     }
     if (g_tlv_count >= WSHIM_TLV_MAX) {
-        static uint8_t overflow_block[WSHIM_TLV_BLOCK];
+        static __thread uint8_t overflow_block[WSHIM_TLV_BLOCK];
 
         /* 超出预期数量时不崩溃：所有变量共用一块零初始化存储。 */
         return overflow_block + (offset < WSHIM_TLV_BLOCK ? offset : 0);

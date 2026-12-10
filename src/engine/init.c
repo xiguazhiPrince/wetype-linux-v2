@@ -239,6 +239,40 @@ static int run_required_list(const wmacho *macho, const uint8_t *raw,
         wlog_verbose("phase=bootstrap address=0x%" PRIx64 " ret=%d", address,
                      ret);
     }
+    /*
+     * 诊断：WETYPE_EXTRA_CTOR=0x...,0x... 在安全清单之后追加执行
+     * 指定 ctor（例如 async/io_services 相关 TU），用于 S06b 定位
+     * 线程池 TLV 初始化来源。
+     */
+    {
+        const char *extra = getenv("WETYPE_EXTRA_CTOR");
+
+        while (extra != NULL && *extra != '\0') {
+            char *end = NULL;
+            uint64_t address = strtoull(extra, &end, 0);
+            int extra_ret = 0;
+
+            if (end == extra) {
+                break;
+            }
+            extra = end;
+            while (*extra == ',' || *extra == ' ') {
+                extra++;
+            }
+            if (address == 0 || !address_in_text(macho, address)) {
+                wlog_warn("phase=bootstrap extra_ctor address=0x%" PRIx64
+                          " detail=\"invalid\"", address);
+                continue;
+            }
+            if (wcall_int_arg(address, NULL, &extra_ret) != WERR_OK) {
+                wlog_warn("phase=bootstrap extra_ctor address=0x%" PRIx64
+                          " detail=\"crashed\"", address);
+                continue;
+            }
+            wlog_verbose("phase=bootstrap extra_ctor address=0x%" PRIx64
+                         " ret=%d", address, extra_ret);
+        }
+    }
     return WERR_OK;
 }
 
