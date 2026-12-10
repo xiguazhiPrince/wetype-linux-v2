@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,24 @@
 #include <unistd.h>
 
 static wtrap_table *g_traps = NULL;
+static sigjmp_buf *g_recovery_jump;
+static const char *g_recovery_symbol;
+
+void trap_set_recovery(sigjmp_buf *jump)
+{
+    g_recovery_jump = jump;
+    g_recovery_symbol = NULL;
+}
+
+void trap_clear_recovery(void)
+{
+    g_recovery_jump = NULL;
+}
+
+const char *trap_last_symbol(void)
+{
+    return g_recovery_symbol;
+}
 
 void trap_common(void);
 __asm__(
@@ -46,6 +65,10 @@ void trap_dispatch(uint64_t index)
     if (entry == NULL) {
         fprintf(stderr, "TRAP symbol=<unknown> lib=0 index=%" PRIu64
                 " caller=0x%" PRIxPTR "\n", index, caller);
+        if (g_recovery_jump != NULL) {
+            g_recovery_symbol = "<unknown>";
+            siglongjmp(*g_recovery_jump, 1);
+        }
         fflush(stderr);
         _exit(WERR_TRAP);
     }
@@ -56,6 +79,10 @@ void trap_dispatch(uint64_t index)
     fprintf(stderr, "TRAP symbol=%s lib=%d dylib=\"%s\" index=%" PRIu64
             " caller=0x%" PRIxPTR "\n",
             entry->symbol, entry->lib, dylib, index, caller);
+    if (g_recovery_jump != NULL) {
+        g_recovery_symbol = entry->symbol;
+        siglongjmp(*g_recovery_jump, 1);
+    }
     fflush(stderr);
     _exit(WERR_TRAP);
 }

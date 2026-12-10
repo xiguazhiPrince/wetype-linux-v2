@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <setjmp.h>
 
 #include "macho/macho.h"
 
@@ -105,5 +106,14 @@ void trap_free(wtrap_table *table);
 /* 汇编入口：%r10 = 桩下标，跳到 trap_dispatch。 */
 void trap_common(void);
 void trap_dispatch(uint64_t index) __attribute__((noreturn));
+
+/*
+ * 可恢复模式：批量执行 __mod_init_func 时，陷阱桩不能直接 _exit(7)，
+ * 而是记录符号并 siglongjmp 回调用循环。恢复模式只应在单线程的 ctor
+ * 执行窗口内开启。
+ */
+void trap_set_recovery(sigjmp_buf *jump);
+void trap_clear_recovery(void);
+const char *trap_last_symbol(void);
 
 #endif /* WETYPE_SHIM_RESOLVER_H */

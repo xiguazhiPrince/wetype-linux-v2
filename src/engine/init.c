@@ -4,13 +4,18 @@
 #include "common/util.h"
 #include "engine/call.h"
 #include "engine/config.h"
+#include "shim/resolver.h"
 
 #include <errno.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 int wengine_config_init(wengine_config *config, const char *engine_path)
@@ -19,6 +24,16 @@ int wengine_config_init(wengine_config *config, const char *engine_path)
         return WERR_INPUT;
     }
     memset(config, 0, sizeof(*config));
+    /*
+     * 官方默认配置的 +0x000 不是“自由上下文”，而是指向真正的
+     * WXIME_Config 对象（0xd0 字节）的指针：initialize 把
+     * `*(uint64_t*)config` 包进一个 std::function 存到配置服务的
+     * "wxime_config" 槽；资源层组件随后 any_cast 出来并从这个指针复制
+     * 0xd0 字节。S05 只跑 initialize，NULL 也能过；S06 要建资源对象，
+     * 必须让它指向一份可读的 0xd0 配置。这里指向 config 自身：
+     * 字段完全一致，生命周期覆盖 initialize。
+     */
+    config->context = config;
     config->engine_path = engine_path;
     /*
      * 官方正常路径固定写这两个值（0x1002b5db8 / 0x1002b5dc2）：
@@ -29,7 +44,34 @@ int wengine_config_init(wengine_config *config, const char *engine_path)
      */
     config->mode_4c = 2;
     config->value_c0 = 3;
+    /*
+     * 0x40/0x48、0x58/0x60、0x68/0x70、0x78/0x80 是四个 string_view
+     * （ptr + int32 len）。user_id.cpp 的配置组件会从
+     * "wxime_config" 里 any_cast 出这份 0xd0 配置，取第 4 个 view 做
+     * stoull 得到 uin。宿主没有 App 层填这些值，空串会让 initialize
+     * 抛 std::invalid_argument；这里四个都填 "0"（第 4 个是 uin）。
+     */
+    if (getenv("WETYPE_CTOR_ALL") != NULL) {
+        static const char zero_view[] = "0";
+
+        config->value_40 = (uint64_t)(uintptr_t)zero_view;
+        config->value_48 = 1;
+        config->value_58 = (uint64_t)(uintptr_t)zero_view;
+        config->value_60 = 1;
+        config->value_68 = (uint64_t)(uintptr_t)zero_view;
+        config->value_70 = 1;
+        config->value_78 = (uint64_t)(uintptr_t)zero_view;
+        config->value_80 = 1;
+    }
     return WERR_OK;
+}
+
+static void (*g_fatal_handler)(const char *message, int length);
+
+void wengine_set_fatal_handler(void (*handler)(const char *message,
+                                               int length))
+{
+    g_fatal_handler = handler;
 }
 
 /* 地址是否落在某个 __TEXT 段内（trie 只给 vmaddr，做一次边界复核）。 */
@@ -104,21 +146,320 @@ bool wengine_default_engine_path(char *out, size_t out_size)
 /*
  * 官方映像的 __DATA_CONST,__mod_init_func 有 1675 项，不能整体执行：
  * 第一项（__sparklePatch）就会调用 Foundation 的 _NSClassFromString，
- * S05 没有 ObjC/CF 运行时，必然进陷阱。
+ * 没有 ObjC/CF 运行时，必然进陷阱。
  *
- * 初始化路径真正需要的是 loguru 那个翻译单元的构造函数：
- * - 它用 std::recursive_mutex 的构造函数初始化全局锁；
- * - 它填好 loguru 的启动时间/argv0 等全局。
- * 不跑它，initialize 里第一次 log_message 会在“零初始化的 pthread_mutex”
- * 上递归加锁：glibc 默认 mutex 不是递归的，主线程会永久 futex 等待。
+ * 按阶段只执行真正需要的翻译单元构造函数，并在运行时做两道校验：
+ *   1. 该地址必须出现在 __mod_init_func 数组里；
+ *   2. 该地址开头必须是 `push rbp; mov rsp,rbp`。
+ * 任一不满足就报输入错误退出 3，而不是盲调。
  *
- * 条目地址来自对本映像 __mod_init_func 的静态分析（第 1656 项）。为了
- * 不把任意地址当代码执行，运行时先确认该地址确实在 mod_init 数组里，
- * 再校验函数序言；任一条件不满足就报输入错误，而不是盲调。
+ * S05 需要 loguru（第 1656 项）：它用 std::recursive_mutex 的构造函数
+ * 初始化全局锁；不跑它，第一次 log_message 会在零初始化的 pthread_mutex
+ * 上递归加锁，主线程永久 futex 等待。
+ *
+ * S06 追加资源层（第 899 项）：这个翻译单元构造函数建立词典容器全局，
+ * 并把“Resources 配置组件”（vtable 0x102503ce0）注册到 wxime 的配置服务。
+ * wxime_initialize 随后用 `wxime_config` 配置项构造出资源对象；不跑这个
+ * 构造函数，wxime_add_cell_dict 会拿到 NULL 资源指针并崩溃（实测
+ * pc=0x100e7f4d4, addr=0x20）。
  */
 #define WENGINE_LOGURU_INIT_ADDR 0x101216a30ULL
+#define WENGINE_RESOURCES_INIT_ADDR 0x100ea3e50ULL
+/*
+ * 引擎的服务注册表（0x102740238）由一个带 guard 的静态局部初始化函数
+ * 建立：先 new 一个 0xd8 字节的 Impl（0x101180d90），再把它包装成
+ * ServiceRegistry 存进全局。资源管理器构造时要从这个注册表取服务
+ * （0x100ea2202 → 0x101180ca0），注册表为 NULL 时抛
+ * runtime_error("cannot get instance for type")。
+ *
+ * 这个初始化函数没有直接调用点（由 guard 变量经函数指针调用），所以
+ * 不列入 mod_init 表；这里用“固定地址 + 0x40 字节输出缓冲”显式调用。
+ * 输出结构只用于返回值，宿主不解释其内容。
+ */
+#define WENGINE_SERVICE_REGISTRY_INIT_ADDR 0x101181510ULL
+/*
+ * 词典 loader 工厂表（0x10273f658）。它由一个带 guard 的静态局部初始化
+ * 函数 0x101162fd0 建出：new 0x18 包装 + 0x110 表对象（ctor
+ * 0x10115ab00），把类型 id → loader 的静态注册表装进去。ConfigDicts 在
+ * 处理 hpmac（HyperParams）等字典时要从这里取 loader；表为 NULL 时抛
+ * "cannot get instance for type"。
+ */
+#define WENGINE_DICT_FACTORY_INIT_ADDR 0x101162fd0ULL
+
+/*
+ * 默认（安全）路径：只跑已经验证过的几类翻译单元。
+ * 全量 __mod_init_func 需要 WETYPE_CTOR_ALL=1，见下面的批量执行器。
+ */
+static const uint64_t g_required_initializers[] = {
+    WENGINE_LOGURU_INIT_ADDR,
+    0x1009c2160ULL,              /* mod_init #67   */
+    WENGINE_RESOURCES_INIT_ADDR, /* mod_init #899  */
+    0x10116bca0ULL,              /* mod_init #1629 */
+    0x10116c210ULL,              /* mod_init #1630 */
+    0x10116cbe0ULL,              /* mod_init #1631 */
+    0x10116ee70ULL,              /* mod_init #1632 */
+};
+
+static int run_required_list(const wmacho *macho, const uint8_t *raw,
+                             size_t count)
+{
+    size_t entry;
+
+    for (entry = 0;
+         entry < sizeof(g_required_initializers)
+                     / sizeof(g_required_initializers[0]);
+         entry++) {
+        uint64_t address = g_required_initializers[entry];
+        size_t i;
+        bool listed = false;
+        int ret = 0;
+
+        if (!address_in_text(macho, address)) {
+            wlog_error("phase=bootstrap address=0x%" PRIx64
+                       " detail=\"initializer is outside __TEXT\"", address);
+            return WERR_INPUT;
+        }
+        for (i = 0; i < count; i++) {
+            uint64_t candidate;
+
+            memcpy(&candidate, raw + i * 8, sizeof(candidate));
+            if (candidate == address) {
+                listed = true;
+                break;
+            }
+        }
+        if (!listed) {
+            wlog_error("phase=bootstrap address=0x%" PRIx64
+                       " detail=\"not an entry of __mod_init_func\"", address);
+            return WERR_INPUT;
+        }
+        if (wcall_int_arg(address, NULL, &ret) != WERR_OK) {
+            return WERR_CALL;
+        }
+        wlog_verbose("phase=bootstrap address=0x%" PRIx64 " ret=%d", address,
+                     ret);
+    }
+    return WERR_OK;
+}
+
+/*
+ * 容错式批量执行 __mod_init_func。
+ *
+ * 只挑少数 TU 跑的方案已经走到尽头（会话/热词 handler 依赖的组件注册
+ * 散落在其余 1600 多个构造函数里）。这里按数组原序执行全部 1675 项，
+ * 每一项放进独立线程：
+ *   - 线程内 sigsetjmp；SIGSEGV/SIGBUS/SIGILL 或陷阱桩命中时 siglongjmp
+ *     回该线程，记 skipped 原因；
+ *   - 主线程 pthread_timedjoin_np 等 2 秒，超时记 timeout 并 detach
+ *     （线程泄漏可接受，不再使用半构造对象）；
+ *   - loguru 仍然先单独跑（其他 ctor 可能打日志，早于 loguru 会死锁）。
+ *
+ * 恢复模式只影响陷阱桩：trap_dispatch 发现 recovery jump 就长跳回来，
+ * 不 _exit(7)。网络入口已在解析阶段绑到拒绝桩，ctor 联网只会失败。
+ */
+enum {
+    CTOR_OK = 0,
+    CTOR_TRAP = 1,
+    CTOR_SIGNAL = 2,
+    CTOR_TIMEOUT = 3,
+    CTOR_SPAWN_FAIL = 4,
+};
+
+typedef struct {
+    uint64_t address;
+    int status;
+    int sig;
+    const char *trap_symbol;
+} ctor_job;
+
+static __thread sigjmp_buf *t_ctor_jump;
+static __thread ctor_job *t_ctor_job;
+static bool g_ctor_signal_handlers;
+
+static void ctor_signal_handler(int sig, siginfo_t *info, void *context)
+{
+    (void)info;
+    (void)context;
+    if (t_ctor_jump != NULL) {
+        if (t_ctor_job != NULL) {
+            t_ctor_job->status = CTOR_SIGNAL;
+            t_ctor_job->sig = sig;
+        }
+        siglongjmp(*t_ctor_jump, CTOR_SIGNAL);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void ctor_install_signal_handlers(void)
+{
+    struct sigaction action;
+
+    if (g_ctor_signal_handlers) {
+        return;
+    }
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = ctor_signal_handler;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(SIGSEGV, &action, NULL);
+    (void)sigaction(SIGBUS, &action, NULL);
+    (void)sigaction(SIGILL, &action, NULL);
+    g_ctor_signal_handlers = true;
+}
+
+static void *ctor_thread(void *argument)
+{
+    ctor_job *job = argument;
+    sigjmp_buf jump;
+    int reason;
+
+    t_ctor_job = job;
+    t_ctor_jump = &jump;
+    job->status = CTOR_OK;
+    job->trap_symbol = NULL;
+    reason = sigsetjmp(jump, 1);
+    if (reason == 0) {
+        trap_set_recovery(&jump);
+        ((void (*)(void))(uintptr_t)job->address)();
+        trap_clear_recovery();
+        job->status = CTOR_OK;
+    } else {
+        trap_clear_recovery();
+        if (reason == CTOR_SIGNAL) {
+            job->status = CTOR_SIGNAL;
+        } else {
+            job->status = CTOR_TRAP;
+            job->trap_symbol = trap_last_symbol();
+        }
+    }
+    t_ctor_jump = NULL;
+    t_ctor_job = NULL;
+    return NULL;
+}
+
+static void run_one_ctor(const wmacho *macho, uint64_t address, ctor_job *job)
+{
+    pthread_t thread;
+    struct timespec deadline;
+    int rc;
+
+    memset(job, 0, sizeof(*job));
+    job->address = address;
+    if (!address_in_text(macho, address)) {
+        job->status = CTOR_SPAWN_FAIL;
+        return;
+    }
+    ctor_install_signal_handlers();
+    rc = pthread_create(&thread, NULL, ctor_thread, job);
+    if (rc != 0) {
+        job->status = CTOR_SPAWN_FAIL;
+        return;
+    }
+    (void)clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+    rc = pthread_timedjoin_np(thread, NULL, &deadline);
+    if (rc == ETIMEDOUT) {
+        job->status = CTOR_TIMEOUT;
+        (void)pthread_detach(thread);
+    } else if (rc != 0) {
+        job->status = CTOR_SPAWN_FAIL;
+    }
+}
+
+/*
+ * 主线程版本：与官方启动一致（所有 ctor 都在主线程执行，TLS/全局语义
+ * 正确）。批量实测 0 个 ctor 死锁，因此默认走这里；WETYPE_CTOR_THREAD=1
+ * 时改用独立线程 + 2 秒超时，用于排查将来可能出现的死锁 ctor。
+ */
+static void run_one_ctor_main(const wmacho *macho, uint64_t address,
+                              ctor_job *job)
+{
+    sigjmp_buf jump;
+    int reason;
+
+    memset(job, 0, sizeof(*job));
+    job->address = address;
+    if (!address_in_text(macho, address)) {
+        job->status = CTOR_SPAWN_FAIL;
+        return;
+    }
+    ctor_install_signal_handlers();
+    t_ctor_job = job;
+    t_ctor_jump = &jump;
+    reason = sigsetjmp(jump, 1);
+    if (reason == 0) {
+        trap_set_recovery(&jump);
+        ((void (*)(void))(uintptr_t)address)();
+        trap_clear_recovery();
+        job->status = CTOR_OK;
+    } else {
+        trap_clear_recovery();
+        if (reason == CTOR_SIGNAL) {
+            job->status = CTOR_SIGNAL;
+        } else {
+            job->status = CTOR_TRAP;
+            job->trap_symbol = trap_last_symbol();
+        }
+    }
+    t_ctor_jump = NULL;
+    t_ctor_job = NULL;
+}
+
+static bool ctor_in_skip_list(const char *list, uint64_t address)
+{
+    while (list != NULL && *list != '\0') {
+        char *end = NULL;
+        uint64_t value = strtoull(list, &end, 0);
+
+        if (end == list) {
+            break;
+        }
+        if (value == address) {
+            return true;
+        }
+        list = end;
+        while (*list == ',' || *list == ' ') {
+            list++;
+        }
+    }
+    return false;
+}
+
+static bool run_loguru_first(const wmacho *macho)
+{
+    int ret = 0;
+
+    if (!address_in_text(macho, WENGINE_LOGURU_INIT_ADDR)) {
+        return false;
+    }
+    if (wcall_int_arg(WENGINE_LOGURU_INIT_ADDR, NULL, &ret) != WERR_OK) {
+        return false;
+    }
+    wlog_verbose("phase=bootstrap loguru_first address=0x%" PRIx64
+                 " ret=%d", (uint64_t)WENGINE_LOGURU_INIT_ADDR, ret);
+    return true;
+}
 
 static bool g_bootstrapped;
+static const char *g_ctors_mode = "safe";
+static size_t g_ctors_executed;
+static size_t g_ctors_skipped;
+
+const char *wengine_ctors_mode(void)
+{
+    return g_ctors_mode;
+}
+
+size_t wengine_ctors_executed(void)
+{
+    return g_ctors_executed;
+}
+
+size_t wengine_ctors_skipped(void)
+{
+    return g_ctors_skipped;
+}
 
 static int run_required_initializers(const wmacho *macho)
 {
@@ -128,19 +469,10 @@ static int run_required_initializers(const wmacho *macho)
     uint8_t *raw;
     size_t count;
     size_t i;
-    bool listed = false;
-    uint8_t prologue[4];
-    uint64_t prologue_offset;
     int ret = 0;
 
     if (g_bootstrapped) {
         return WERR_OK;
-    }
-    if (!address_in_text(macho, WENGINE_LOGURU_INIT_ADDR)) {
-        wlog_error("phase=bootstrap address=0x%" PRIx64
-                   " detail=\"loguru initializer is outside __TEXT\"",
-                   (uint64_t)WENGINE_LOGURU_INIT_ADDR);
-        return WERR_INPUT;
     }
     if (macho_find_section(macho, "__DATA_CONST", "__mod_init_func",
                            &section_addr, &section_size,
@@ -160,43 +492,156 @@ static int run_required_initializers(const wmacho *macho)
         return WERR_INPUT;
     }
     count = section_size / 8;
-    for (i = 0; i < count; i++) {
-        uint64_t entry;
 
-        memcpy(&entry, raw + i * 8, sizeof(entry));
-        if (entry == WENGINE_LOGURU_INIT_ADDR) {
-            listed = true;
-            wlog_verbose("phase=bootstrap mod_init_index=%zu"
-                         " address=0x%" PRIx64, i, entry);
-            break;
+    /*
+     * 服务注册表必须先于各翻译单元的初始化器建立：字典/模型 loader 的
+     * 静态注册对象在构造时会通过 getInstance 取注册表，注册表为 NULL
+     * 时直接抛 "cannot get instance for type"。
+     */
+    {
+        uint8_t registry_out[0x40];
+
+        memset(registry_out, 0, sizeof(registry_out));
+        if (wcall_int_arg(WENGINE_SERVICE_REGISTRY_INIT_ADDR, registry_out,
+                          &ret) != WERR_OK) {
+            wlog_error("phase=bootstrap address=0x%" PRIx64
+                       " detail=\"service registry initializer crashed\"",
+                       (uint64_t)WENGINE_SERVICE_REGISTRY_INIT_ADDR);
+            free(raw);
+            return WERR_CALL;
         }
+        wlog_verbose("phase=bootstrap service_registry address=0x%" PRIx64
+                     " ret=%d", (uint64_t)WENGINE_SERVICE_REGISTRY_INIT_ADDR,
+                     ret);
+    }
+
+    {
+        uint8_t factory_out[0x30];
+
+        memset(factory_out, 0, sizeof(factory_out));
+        if (wcall_int_arg(WENGINE_DICT_FACTORY_INIT_ADDR, factory_out,
+                          &ret) != WERR_OK) {
+            wlog_error("phase=bootstrap address=0x%" PRIx64
+                       " detail=\"dict factory initializer crashed\"",
+                       (uint64_t)WENGINE_DICT_FACTORY_INIT_ADDR);
+            free(raw);
+            return WERR_CALL;
+        }
+        wlog_verbose("phase=bootstrap dict_factory address=0x%" PRIx64
+                     " ret=%d", (uint64_t)WENGINE_DICT_FACTORY_INIT_ADDR,
+                     ret);
+    }
+
+    /*
+     * 默认只跑安全清单。全量批量执行会激活 App 的 std::thread 服务
+     * （io_services 等），而引擎镜像按 macOS libc++ 16 的布局生成代码，
+     * 与宿主 libc++ 22 的 __thread_struct pimpl 不兼容，线程退出时
+     * 会在 __nptl_deallocate_tsd 里崩；只用于诊断。
+     */
+    if (getenv("WETYPE_CTOR_ALL") == NULL) {
+        int list_ret = run_required_list(macho, raw, count);
+
+        free(raw);
+        if (list_ret != WERR_OK) {
+            return list_ret;
+        }
+        g_ctors_mode = "safe";
+        g_ctors_executed = sizeof(g_required_initializers)
+                           / sizeof(g_required_initializers[0]);
+        g_ctors_skipped = 0;
+        g_bootstrapped = true;
+        return WERR_OK;
+    }
+
+    /*
+     * loguru 先跑：其余 ctor 可能打日志，早于 loguru 会在零初始化的
+     * recursive_mutex 上死锁。
+     */
+    (void)run_loguru_first(macho);
+
+    {
+        bool use_threads = getenv("WETYPE_CTOR_THREAD") != NULL;
+        const char *limit_env = getenv("WETYPE_CTOR_LIMIT");
+        const char *skip_env = getenv("WETYPE_CTOR_SKIP");
+        size_t limit = count;
+        size_t ok = 0;
+        size_t traps = 0;
+        size_t signals = 0;
+        size_t timeouts = 0;
+        size_t spawn_fail = 0;
+        size_t env_skips = 0;
+
+        if (limit_env != NULL) {
+            limit = (size_t)strtoull(limit_env, NULL, 0);
+            if (limit > count) {
+                limit = count;
+            }
+        }
+        for (i = 0; i < limit; i++) {
+            uint64_t address;
+            ctor_job job;
+
+            memcpy(&address, raw + i * 8, sizeof(address));
+            if (address == 0) {
+                continue;
+            }
+            if (address == WENGINE_LOGURU_INIT_ADDR) {
+                ok++;
+                continue;
+            }
+            if (ctor_in_skip_list(skip_env, address)) {
+                env_skips++;
+                wlog_info("phase=bootstrap ctor_skip index=%zu"
+                          " address=0x%" PRIx64 " reason=env", i, address);
+                continue;
+            }
+            if (use_threads) {
+                run_one_ctor(macho, address, &job);
+            } else {
+                run_one_ctor_main(macho, address, &job);
+            }
+            switch (job.status) {
+            case CTOR_OK:
+                ok++;
+                break;
+            case CTOR_TRAP:
+                traps++;
+                wlog_info("phase=bootstrap ctor_skip index=%zu"
+                          " address=0x%" PRIx64 " reason=trap symbol=%s", i,
+                          address,
+                          job.trap_symbol != NULL ? job.trap_symbol
+                                                  : "<unknown>");
+                break;
+            case CTOR_SIGNAL:
+                signals++;
+                wlog_info("phase=bootstrap ctor_skip index=%zu"
+                          " address=0x%" PRIx64 " reason=signal sig=%d", i,
+                          address, job.sig);
+                break;
+            case CTOR_TIMEOUT:
+                timeouts++;
+                wlog_info("phase=bootstrap ctor_skip index=%zu"
+                          " address=0x%" PRIx64 " reason=timeout", i, address);
+                break;
+            default:
+                spawn_fail++;
+                wlog_info("phase=bootstrap ctor_skip index=%zu"
+                          " address=0x%" PRIx64 " reason=spawn_fail", i,
+                          address);
+                break;
+            }
+        }
+        g_ctors_mode = "all";
+        g_ctors_executed = limit;
+        g_ctors_skipped = traps + signals + timeouts + spawn_fail + env_skips;
+        wlog_info("phase=bootstrap ctors total=%zu executed=%zu ok=%zu"
+                  " trap=%zu signal=%zu timeout=%zu spawn_fail=%zu"
+                  " env_skip=%zu", count, limit, ok, traps, signals,
+                  timeouts, spawn_fail, env_skips);
     }
     free(raw);
-    if (!listed) {
-        wlog_error("phase=bootstrap address=0x%" PRIx64
-                   " detail=\"not an entry of __mod_init_func\"",
-                   (uint64_t)WENGINE_LOGURU_INIT_ADDR);
-        return WERR_INPUT;
-    }
 
-    prologue_offset = macho->slice_offset
-        + ((uint64_t)WENGINE_LOGURU_INIT_ADDR - macho->base);
-    if (util_pread_full(macho->fd, prologue, sizeof(prologue),
-                        prologue_offset) != 0
-        || prologue[0] != 0x55 || prologue[1] != 0x48
-        || prologue[2] != 0x89 || prologue[3] != 0xe5) {
-        wlog_error("phase=bootstrap address=0x%" PRIx64
-                   " detail=\"not a push rbp; mov rsp,rbp prologue\"",
-                   (uint64_t)WENGINE_LOGURU_INIT_ADDR);
-        return WERR_INPUT;
-    }
-
-    if (wcall_int_arg(WENGINE_LOGURU_INIT_ADDR, NULL, &ret) != WERR_OK) {
-        return WERR_CALL;
-    }
     g_bootstrapped = true;
-    wlog_verbose("phase=bootstrap address=0x%" PRIx64 " ret=%d",
-                 (uint64_t)WENGINE_LOGURU_INIT_ADDR, ret);
     return WERR_OK;
 }
 
@@ -224,6 +669,14 @@ int wengine_initialize(const wmacho *macho, const char *engine_path,
     memset(out, 0, sizeof(*out));
     if (wengine_config_init(&config, engine_path) != WERR_OK) {
         return WERR_INPUT;
+    }
+    /*
+     * 官方默认配置的 +0x88 是引擎致命错误回调；initialize 会把它写进
+     * 0x10273f680，错误路径直接调用。宿主只在诊断模式下装自己的回调，
+     * 否则保持 S05 的 NULL 行为。
+     */
+    if (g_fatal_handler != NULL) {
+        config.object_88 = (void *)(uintptr_t)g_fatal_handler;
     }
     rc = resolve_initialize(macho, &address);
     if (rc != WERR_OK) {

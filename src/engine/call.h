@@ -73,6 +73,20 @@ int wcall_cstring(uint64_t address, wcall_result *out);
  */
 int wcall_int_arg(uint64_t address, void *arg, int *out_ret);
 
+/*
+ * 通用整数参数调用：按 System V AMD64 约定传 nargs 个 64 位整数
+ * （0..9 个；第 7 个起走栈参数），返回值写 *out_rax。
+ *
+ * 用于 `wxime_create_session`（1 参）、`wxime_process_input`（5 参）、
+ * `wxime_select_candidate`（9 参）这类宿主没有 C 原型可用的官方入口。
+ * 宿主只执行 x86_64 切片，因此这里不做跨架构抽象。
+ *
+ * 返回 WERR_OK / WERR_INPUT / WERR_CALL（信号细节见 wcall_last_fault）。
+ */
+#define WCALL_MAX_ARGS 9
+int wcall_multi(uint64_t address, int nargs, const uint64_t *args,
+                uint64_t *out_rax);
+
 const wcall_fault *wcall_last_fault(void);
 
 /*

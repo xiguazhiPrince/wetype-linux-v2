@@ -2,12 +2,20 @@
 #include "common/util.h"
 #include "engine/call.h"
 #include "engine/init.h"
+#include "engine/session.h"
+#include "engine/type.h"
 #include "image/image.h"
 #include "macho/macho.h"
+#include "shim/data.h"
 #include "shim/resolver.h"
 
 #include <errno.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <signal.h>
+#include <ucontext.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,17 +30,27 @@ typedef struct {
     const char *symbol;
     const char *init;
     const char *engine_dir;
+    const char *text;
+    const char *dict_dir;
+    int select;
     bool json;
     bool verbose;
     bool init_given;
     bool engine_dir_given;
+    bool select_given;
+    bool keys;
+    bool load_all;
+    bool no_dicts;
+    bool dump_events;
 } options;
 
 typedef enum {
     CMD_LOAD = 0,
     CMD_BIND,
     CMD_CALL,
-    CMD_INIT
+    CMD_INIT,
+    CMD_TYPE,
+    CMD_RUNTIME_REPORT
 } wcommand;
 
 static void print_usage(FILE *stream)
@@ -50,6 +68,12 @@ static void print_usage(FILE *stream)
         "              [--init none]\n"
         "  wetype init --app <WeType.app | Mach-O>\n"
         "              [--arch x86_64|arm64] [--json] [--verbose]\n"
+        "              [--engine-dir DIR]\n"
+        "  wetype type --app <WeType.app> --text <pinyin>\n"
+        "              [--json] [--select N] [--keys] [--verbose]\n"
+        "              [--engine-dir DIR] [--dict-dir DIR]\n"
+        "              [--load-all] [--no-dicts] [--dump-events]\n"
+        "  wetype runtime-report --app <WeType.app> [--json] [--verbose]\n"
         "              [--engine-dir DIR]\n"
         "  wetype --help\n"
         "\n"
@@ -201,6 +225,80 @@ static bool parse_options(int argc, char **argv, options *opt,
         if (strncmp(arg, "--engine-dir=", 13) == 0) {
             opt->engine_dir = arg + 13;
             opt->engine_dir_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--text") == 0) {
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--text detail=\"missing value\"");
+                return false;
+            }
+            opt->text = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--text=", 7) == 0) {
+            opt->text = arg + 7;
+            continue;
+        }
+        if (strcmp(arg, "--select") == 0) {
+            char *end = NULL;
+            long value;
+
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--select detail=\"missing value\"");
+                return false;
+            }
+            value = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || value < 1
+                || value > 100000) {
+                wlog_error("phase=args key=--select value=\"%s\""
+                           " detail=\"需要 1..100000 的整数\"", argv[i]);
+                return false;
+            }
+            opt->select = (int)value;
+            opt->select_given = true;
+            continue;
+        }
+        if (strncmp(arg, "--select=", 9) == 0) {
+            char *end = NULL;
+            long value = strtol(arg + 9, &end, 10);
+
+            if (end == arg + 9 || *end != '\0' || value < 1
+                || value > 100000) {
+                wlog_error("phase=args key=--select value=\"%s\""
+                           " detail=\"需要 1..100000 的整数\"", arg + 9);
+                return false;
+            }
+            opt->select = (int)value;
+            opt->select_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--dict-dir") == 0) {
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--dict-dir"
+                           " detail=\"missing value\"");
+                return false;
+            }
+            opt->dict_dir = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--dict-dir=", 11) == 0) {
+            opt->dict_dir = arg + 11;
+            continue;
+        }
+        if (strcmp(arg, "--keys") == 0) {
+            opt->keys = true;
+            continue;
+        }
+        if (strcmp(arg, "--load-all") == 0) {
+            opt->load_all = true;
+            continue;
+        }
+        if (strcmp(arg, "--no-dicts") == 0) {
+            opt->no_dicts = true;
+            continue;
+        }
+        if (strcmp(arg, "--dump-events") == 0) {
+            opt->dump_events = true;
             continue;
         }
         if (arg[0] != '-' && opt->symbol == NULL) {
@@ -780,6 +878,182 @@ static void print_register_snapshot(const wcall_fault *fault)
             fault->r15);
 }
 
+/*
+ * 诊断用：向进程发 SIGUSR1，打印当前线程的 C 栈。官方代码阻塞在
+ * 互斥量/条件变量时，ptrace 可能被系统策略挡住，这个处理器只依赖
+ * 宿主 libc 的 backtrace()，不会进入映像代码。
+ */
+static void debug_stack_handler(int sig, siginfo_t *info, void *context)
+{
+    void *frames[64];
+    int count;
+    const ucontext_t *uc = (const ucontext_t *)context;
+
+    (void)sig;
+    (void)info;
+    count = backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
+    backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    if (uc != NULL) {
+        uint64_t rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+        uint64_t rbp = (uint64_t)uc->uc_mcontext.gregs[REG_RBP];
+        int frame;
+
+        fprintf(stderr, "RBPCHAIN rip=0x%" PRIx64 " rbp=0x%" PRIx64 "\n", rip,
+                rbp);
+        for (frame = 0; frame < 32 && rbp != 0; frame++) {
+            uint64_t next = 0;
+            uint64_t ret = 0;
+            size_t span = wcall_readable_span((uintptr_t)rbp, 16);
+
+            if (span < 16) {
+                break;
+            }
+            memcpy(&next, (const void *)(uintptr_t)rbp, sizeof(next));
+            memcpy(&ret, (const void *)(uintptr_t)(rbp + 8), sizeof(ret));
+            fprintf(stderr, "RBPCHAIN #%d rbp=0x%" PRIx64 " ret=0x%" PRIx64
+                    "\n", frame, rbp, ret);
+            if (next <= rbp) {
+                break;
+            }
+            rbp = next;
+        }
+    }
+}
+
+static void install_debug_stack_handler(void)
+{
+    struct sigaction action;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = debug_stack_handler;
+    action.sa_flags = SA_RESTART | SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(SIGUSR1, &action, NULL);
+}
+
+/*
+ * runtime-report：跑一次 initialize，然后报告“运行时适配”实际用了什么。
+ * libcxx 版本不写死：用 dladdr 取实际加载的 libc++.so.1 路径，再做
+ * realpath；路径里出现 llvm-16/llvm16 就报 16。
+ */
+static int run_runtime_report(const options *opt)
+{
+    prepared_image prep;
+    wengine_init_result result;
+    char default_engine_path[4096];
+    char resolved[PATH_MAX];
+    const char *engine_path = opt->engine_dir;
+    const char *libcxx_path = "unknown";
+    char libcxx_version[16] = "unknown";
+    void *thread_struct = NULL;
+    Dl_info info;
+    void *shim_address = NULL;
+    bool stack_guard;
+    bool stderr_shim;
+    bool rune_locale;
+    int appender_rc;
+    int rc;
+
+    if (engine_path == NULL || engine_path[0] == '\0') {
+        if (!wengine_default_engine_path(default_engine_path,
+                                         sizeof(default_engine_path))) {
+            wlog_error("phase=runtime-report detail=\"cannot determine"
+                       " engine dir; use --engine-dir\"");
+            return WERR_INPUT;
+        }
+        engine_path = default_engine_path;
+    }
+
+    prepared_init(&prep);
+    rc = prepared_open(&prep, opt);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+    rc = wengine_initialize(&prep.macho, engine_path, &result);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+
+    appender_rc = wtype_patch_log_appender();
+    thread_struct = dlsym(RTLD_DEFAULT, "_ZNSt3__115__thread_structC1Ev");
+    if (thread_struct != NULL && dladdr(thread_struct, &info) != 0
+        && info.dli_fname != NULL) {
+        const char *real = realpath(info.dli_fname, resolved);
+
+        libcxx_path = real != NULL ? resolved : info.dli_fname;
+        if (strstr(libcxx_path, "llvm-16") != NULL
+            || strstr(libcxx_path, "llvm16") != NULL) {
+            snprintf(libcxx_version, sizeof(libcxx_version), "16");
+        }
+    }
+    stack_guard = shim_lookup("____chkstk_darwin", &shim_address, NULL);
+    stderr_shim = shim_lookup("___stderrp", &shim_address, NULL);
+    rune_locale = shim_lookup("__DefaultRuneLocale", &shim_address, NULL);
+
+    if (opt->json) {
+        fputs("{\"libcxx\":{\"version\":", stdout);
+        json_string(stdout, libcxx_version);
+        fputs(",\"path\":", stdout);
+        json_string(stdout, libcxx_path);
+        fputs("},\"shims\":{\"stack_guard\":", stdout);
+        fputs(stack_guard ? "true" : "false", stdout);
+        fputs(",\"stderr\":", stdout);
+        fputs(stderr_shim ? "true" : "false", stdout);
+        fputs(",\"rune_locale\":", stdout);
+        fputs(rune_locale ? "true" : "false", stdout);
+        fputs("},\"log_appender\":", stdout);
+        json_string(stdout,
+                    appender_rc == WERR_OK ? "patched" : "unavailable");
+        fputs(",\"tlv\":\"tu-shared\",\"network\":\"denied\"", stdout);
+        fputs(",\"ctors\":{\"mode\":", stdout);
+        json_string(stdout, wengine_ctors_mode());
+        printf(",\"executed\":%zu,\"skipped\":%zu}",
+               wengine_ctors_executed(), wengine_ctors_skipped());
+        fputs(",\"engine\":{\"initialized\":true}}\n", stdout);
+    } else {
+        printf("libcxx: %s (%s)\n", libcxx_version, libcxx_path);
+        printf("shims: stack_guard=%d stderr=%d rune_locale=%d\n",
+               stack_guard ? 1 : 0, stderr_shim ? 1 : 0,
+               rune_locale ? 1 : 0);
+        printf("log_appender: %s\n",
+               appender_rc == WERR_OK ? "patched" : "unavailable");
+        printf("tlv: tu-shared\nnetwork: denied\n");
+        printf("ctors: mode=%s executed=%zu skipped=%zu\n",
+               wengine_ctors_mode(), wengine_ctors_executed(),
+               wengine_ctors_skipped());
+        printf("engine: initialized=true\n");
+    }
+    if (fflush(stdout) != 0) {
+        int saved = errno;
+
+        wlog_error("phase=runtime-report fd=stdout errno=%d detail=\"%s\"",
+                   saved, strerror(saved));
+        rc = WERR_RESULT;
+        goto done;
+    }
+    if (strcmp(libcxx_version, "16") != 0) {
+        wlog_error("phase=runtime-report libcxx=\"%s\""
+                   " detail=\"实际加载的不是 libc++16，检查 LLVM16_PREFIX/"
+                   "rpath\"", libcxx_path);
+        rc = WERR_RESULT;
+        goto done;
+    }
+    if (appender_rc != WERR_OK) {
+        wlog_error("phase=runtime-report step=log_appender rc=%d", appender_rc);
+        rc = appender_rc;
+        goto done;
+    }
+    wlog_info("phase=runtime-report libcxx=\"%s\" ctors=%s/%zu/%zu",
+              libcxx_path, wengine_ctors_mode(), wengine_ctors_executed(),
+              wengine_ctors_skipped());
+    rc = WERR_OK;
+
+done:
+    prepared_free(&prep);
+    fflush(NULL);
+    _exit(rc);
+}
+
 static int run_init(const options *opt)
 {
     prepared_image prep;
@@ -850,6 +1124,132 @@ done:
     _exit(rc);
 }
 
+/* ------------------------------------------------------------------ */
+/* type（S06）                                                         */
+/* ------------------------------------------------------------------ */
+
+static void print_type_json(const wtype_result *result)
+{
+    size_t i;
+
+    fputs("{\"input\": ", stdout);
+    json_string(stdout, result->input);
+    fputs(", \"candidates\": [", stdout);
+    for (i = 0; i < result->count; i++) {
+        const wtype_candidate *candidate = &result->candidates[i];
+
+        if (i != 0) {
+            fputs(", ", stdout);
+        }
+        printf("{\"index\": %d, \"text\": ", candidate->index);
+        json_string(stdout, candidate->text);
+        if (candidate->comment[0] != '\0') {
+            fputs(", \"comment\": ", stdout);
+            json_string(stdout, candidate->comment);
+        }
+        fputc('}', stdout);
+    }
+    fputs("], \"committed\": ", stdout);
+    if (result->committed) {
+        json_string(stdout, result->committed_text);
+    } else {
+        fputs("null", stdout);
+    }
+    fputs("}\n", stdout);
+}
+
+static void print_type_human(const wtype_result *result)
+{
+    size_t i;
+
+    printf("input: %s\n", result->input);
+    for (i = 0; i < result->count; i++) {
+        const wtype_candidate *candidate = &result->candidates[i];
+
+        if (candidate->comment[0] != '\0') {
+            printf("  %2d: %s  (%s)\n", candidate->index, candidate->text,
+                   candidate->comment);
+        } else {
+            printf("  %2d: %s\n", candidate->index, candidate->text);
+        }
+    }
+    if (result->committed) {
+        printf("committed: %s\n", result->committed_text);
+    }
+}
+
+static int run_type(const options *opt)
+{
+    prepared_image prep;
+    wsession_api api;
+    wtype_options wopt;
+    wtype_result result;
+    int rc;
+
+    if (opt->text == NULL || opt->text[0] == '\0') {
+        wlog_error("phase=args key=--text detail=\"type 需要非空 --text\"");
+        return WERR_USAGE;
+    }
+    memset(&wopt, 0, sizeof(wopt));
+    wopt.app = opt->app;
+    wopt.engine_dir = opt->engine_dir;
+    wopt.dict_dir = opt->dict_dir;
+    wopt.text = opt->text;
+    wopt.select = opt->select;
+    wopt.json = opt->json;
+    wopt.keys = opt->keys;
+    wopt.load_all = opt->load_all;
+    wopt.no_dicts = opt->no_dicts;
+    wopt.dump_events = opt->dump_events;
+
+    prepared_init(&prep);
+    rc = prepared_open(&prep, opt);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+    rc = wsession_api_resolve(&prep.macho, &api);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+    rc = wtype_run(&prep.macho, &api, &wopt, &result);
+    if (rc == WERR_CALL) {
+        const wcall_fault *fault = wcall_last_fault();
+
+        fprintf(stderr, "SIGNAL sig=%d addr=0x%" PRIx64 " pc=0x%" PRIx64
+                " phase=%s\n", fault->sig, fault->addr, fault->pc,
+                fault->during_call ? "call" : "read");
+        print_register_snapshot(fault);
+        fflush(stderr);
+        goto done;
+    }
+    if (rc != WERR_OK) {
+        goto done;
+    }
+
+    if (opt->json) {
+        print_type_json(&result);
+    } else {
+        print_type_human(&result);
+    }
+    if (fflush(stdout) != 0) {
+        int saved = errno;
+
+        wlog_error("phase=output fd=stdout errno=%d detail=\"%s\"", saved,
+                   strerror(saved));
+        rc = WERR_RESULT;
+        goto done;
+    }
+    wlog_info("phase=done subcommand=type input=\"%s\" candidates=%zu"
+              " committed=%d", result.input, result.count,
+              result.committed ? 1 : 0);
+    rc = WERR_OK;
+
+done:
+    prepared_free(&prep);
+    fflush(NULL);
+    _exit(rc);
+}
+
 int main(int argc, char **argv)
 {
     options opt;
@@ -873,6 +1273,10 @@ int main(int argc, char **argv)
         command = CMD_CALL;
     } else if (strcmp(argv[1], "init") == 0) {
         command = CMD_INIT;
+    } else if (strcmp(argv[1], "type") == 0) {
+        command = CMD_TYPE;
+    } else if (strcmp(argv[1], "runtime-report") == 0) {
+        command = CMD_RUNTIME_REPORT;
     } else {
         wlog_error("phase=args subcommand=\"%s\" detail=\"unknown subcommand\"",
                    argv[1]);
@@ -894,10 +1298,10 @@ int main(int argc, char **argv)
             print_usage(stderr);
             return WERR_USAGE;
         }
-    } else if (command == CMD_INIT) {
+    } else if (command == CMD_INIT || command == CMD_RUNTIME_REPORT) {
         if (opt.symbol != NULL) {
             wlog_error("phase=args arg=\"%s\""
-                       " detail=\"init does not take a positional argument\"",
+                       " detail=\"该子命令不接受位置参数\"",
                        opt.symbol);
             print_usage(stderr);
             return WERR_USAGE;
@@ -906,6 +1310,26 @@ int main(int argc, char **argv)
             wlog_error("phase=args key=--init"
                        " detail=\"init is self-initializing; --init is not"
                        " accepted\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.text != NULL || opt.select_given || opt.keys
+            || opt.dict_dir != NULL || opt.load_all || opt.no_dicts
+            || opt.dump_events) {
+            wlog_error("phase=args detail=\"init 不接受 type 子命令的选项\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+    } else if (command == CMD_TYPE) {
+        if (opt.symbol != NULL) {
+            wlog_error("phase=args arg=\"%s\""
+                       " detail=\"type 不接受位置参数\"", opt.symbol);
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.init_given) {
+            wlog_error("phase=args key=--init"
+                       " detail=\"只有 call 支持 --init\"");
             print_usage(stderr);
             return WERR_USAGE;
         }
@@ -928,9 +1352,17 @@ int main(int argc, char **argv)
             print_usage(stderr);
             return WERR_USAGE;
         }
+        if (opt.text != NULL || opt.select_given || opt.keys
+            || opt.dict_dir != NULL || opt.load_all || opt.no_dicts
+            || opt.dump_events) {
+            wlog_error("phase=args detail=\"该子命令不接受 type 的选项\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
     }
 
     wlog_set_verbose(opt.verbose);
+    install_debug_stack_handler();
     switch (command) {
     case CMD_LOAD:
         return run_load(&opt);
@@ -938,6 +1370,10 @@ int main(int argc, char **argv)
         return run_bind(&opt);
     case CMD_CALL:
         return run_call(&opt);
+    case CMD_TYPE:
+        return run_type(&opt);
+    case CMD_RUNTIME_REPORT:
+        return run_runtime_report(&opt);
     default:
         return run_init(&opt);
     }

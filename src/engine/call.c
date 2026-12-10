@@ -374,3 +374,125 @@ int wcall_int_arg(uint64_t address, void *arg, int *out_ret)
     wguard_restore(&guard);
     return WERR_OK;
 }
+
+/*
+ * 按 System V AMD64 传参。官方入口的参数个数不一（1/3/4/5/9 个），
+ * 用一个按个数分派的 switch 比手写内联汇编可读，也不会被编译器优化掉
+ * 多出来的寄存器传参。
+ *
+ * 返回值统一按 64 位取：指针型入口（create_session）返回指针，
+ * int 型入口只使用低 32 位，调用方自己截断。
+ */
+int wcall_multi(uint64_t address, int nargs, const uint64_t *args,
+                uint64_t *out_rax)
+{
+    wguard guard;
+    uint64_t result = 0;
+
+    if (out_rax == NULL || nargs < 0 || nargs > WCALL_MAX_ARGS) {
+        return WERR_INPUT;
+    }
+    if (args == NULL && nargs > 0) {
+        return WERR_INPUT;
+    }
+    *out_rax = 0;
+    memset(&g_fault, 0, sizeof(g_fault));
+    g_inside_call = 1;
+    g_guard_active = 1;
+
+    if (wguard_install(&guard) != 0) {
+        g_guard_active = 0;
+        g_inside_call = 0;
+        return WERR_CALL;
+    }
+
+    if (sigsetjmp(g_return_point, 1) != 0) {
+        g_guard_active = 0;
+        g_inside_call = 0;
+        wguard_restore(&guard);
+        wlog_verbose("phase=call signal=%d addr=0x%" PRIx64 " pc=0x%" PRIx64
+                     " where=%s", g_fault.sig, g_fault.addr, g_fault.pc,
+                     g_fault.during_call ? "call" : "read");
+        return WERR_CALL;
+    }
+
+    switch (nargs) {
+    case 0:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(void))(uintptr_t)address)();
+        break;
+    case 1:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t))(uintptr_t)address)(
+            args[0]);
+        break;
+    case 2:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t))
+                                       (uintptr_t)address)(args[0], args[1]);
+        break;
+    case 3:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2]);
+        break;
+    case 4:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3]);
+        break;
+    case 5:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4]);
+        break;
+    case 6:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4], args[5]);
+        break;
+    case 7:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4], args[5],
+                                                           args[6]);
+        break;
+    case 8:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4], args[5],
+                                                           args[6], args[7]);
+        break;
+    default:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4], args[5],
+                                                           args[6], args[7],
+                                                           args[8]);
+        break;
+    }
+
+    g_inside_call = 0;
+    g_guard_active = 0;
+    wguard_restore(&guard);
+    *out_rax = result;
+    return WERR_OK;
+}
