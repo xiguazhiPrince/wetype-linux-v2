@@ -1,30 +1,32 @@
 #!/usr/bin/env bash
-# 本地检查入口：单元测试 + CLI 冒烟 + 固定验收。
-# 不依赖 make/gcc；所有步骤都可以在只有 python3 的机器上执行。
+# 总检查入口：单元测试 + 已启用阶段的验收脚本。
+# 由 lead 维护；实现 agent 不得修改。
+#
+# 已启用阶段列在 tests/accept/ACTIVE 中，每次阶段合入后由 lead 追加。
+# 尚未实现的阶段脚本即使已存在也不会被执行。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 PY="${PYTHON:-python3}"
-APP="${WETYPE_APP:-/home/x/文档/wetype-core-3.0.2.689/WeType.app}"
-
-# 不把 __pycache__ 留在工作区，保持仓库干净。
 export PYTHONDONTWRITEBYTECODE=1
+ACTIVE="$ROOT/tests/accept/ACTIVE"
 
 echo "== 单元测试 =="
 "$PY" -m unittest discover -s tests/unit -p 'test_*.py'
 
-echo "== CLI 冒烟（--help）=="
-"$PY" tools/machoinspect.py --help >/dev/null
-
-if [ -d "$APP" ]; then
-    echo "== 固定验收 tests/accept/S01.sh =="
-    bash tests/accept/S01.sh
-else
-    echo "ERROR: 找不到官方 App ($APP)，无法执行固定验收。" >&2
-    echo "       只跑单元测试请用：$PY -m unittest discover -s tests/unit" >&2
-    exit 1
-fi
+while IFS= read -r stage || [ -n "$stage" ]; do
+    case "$stage" in
+        ''|'#'*) continue ;;
+    esac
+    f="tests/accept/${stage}.sh"
+    if [ ! -f "$f" ]; then
+        echo "FAIL: 已启用阶段缺少验收脚本 $f" >&2
+        exit 1
+    fi
+    echo "== 验收 $f =="
+    bash "$f" || { echo "FAIL: $f" >&2; exit 1; }
+done < "$ACTIVE"
 
 echo "check.sh: OK"

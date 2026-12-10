@@ -1,10 +1,34 @@
-# 便捷入口；本阶段环境没有 make/gcc，日常检查请直接用 scripts/check.sh。
+# 便捷入口；Python 侦察工具与 S02 C 宿主共用。
 PY ?= python3
+CC ?= gcc
 APP ?= /home/x/文档/wetype-core-3.0.2.689/WeType.app
 
-.PHONY: all check unit accept inspect clean
+WETYPE_CFLAGS ?= -std=c11 -Wall -Wextra -O2 -g
+WETYPE_CPPFLAGS ?= -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Isrc
+
+WETYPE_SRCS := \
+	src/common/log.c \
+	src/common/util.c \
+	src/macho/fat.c \
+	src/macho/loadcmd.c \
+	src/image/map.c \
+	cli/main.c
+WETYPE_OBJS := $(patsubst %.c,build/obj/%.o,$(WETYPE_SRCS))
+WETYPE_DEPS := $(WETYPE_OBJS:.o=.d)
+
+.PHONY: all check unit accept inspect clean wetype
 
 all: check
+
+wetype: build/wetype
+
+build/wetype: $(WETYPE_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(WETYPE_CFLAGS) $(LDFLAGS) -o $@ $(WETYPE_OBJS)
+
+build/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(WETYPE_CPPFLAGS) $(WETYPE_CFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 check:
 	bash scripts/check.sh
@@ -12,11 +36,14 @@ check:
 unit:
 	$(PY) -m unittest discover -s tests/unit -p 'test_*.py'
 
-accept:
+accept: wetype
 	bash tests/accept/S01.sh
+	bash tests/accept/S02.sh
 
 inspect:
 	$(PY) tools/machoinspect.py inspect --app "$(APP)"
 
 clean:
-	rm -rf tools/__pycache__ tests/unit/__pycache__
+	rm -rf build tools/__pycache__ tests/unit/__pycache__
+
+-include $(WETYPE_DEPS)
