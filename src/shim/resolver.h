@@ -20,6 +20,12 @@ typedef struct {
     size_t trap_index;
     int lib;
     bool lib_known;
+    /*
+     * 前缀 "_" 决定符号的 Mach-O 原名；kind 记录它是宿主垫片里的
+     * 数据符号还是函数符号（dlsym 命中的按函数处理）。
+     */
+    bool shim_data;
+    bool shim_hit;
 } wresolved_symbol;
 
 typedef struct {

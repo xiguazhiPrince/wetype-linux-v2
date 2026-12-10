@@ -44,6 +44,15 @@ void wlog_info(const char *fmt, ...)
     va_end(args);
 }
 
+void wlog_warn(const char *fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    emit("WARN", fmt, args);
+    va_end(args);
+}
+
 void wlog_verbose(const char *fmt, ...)
 {
     va_list args;

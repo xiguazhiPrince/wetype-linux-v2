@@ -47,7 +47,7 @@ bind 槽位落在 `__DATA_CONST`（`__got` 等）和 `__DATA`
 
 `DO_*_ADD_ADDR_*` 和 `DO_*_ULEB_TIMES_SKIPPING_ULEB` 的步进是
 **`8 + skip`**，不是 `skip`。这里写错会让后续槽位整体错位，表现为大量
-“指针不在映像内”。`DO_BIND` 本身不移动偏移。
+“指针不在映像内”。`DO_BIND` 绑定成功后同样前进 8 字节；漏掉这一步会让连续 `DO_BIND` 全落到同一槽位（S03 曾出现，S04 已修复）。
 
 ### 2.4 DONE
 

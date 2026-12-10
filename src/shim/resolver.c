@@ -2,6 +2,7 @@
 
 #include "common/log.h"
 #include "macho/macho.h"
+#include "shim/data.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -191,6 +192,8 @@ int resolver_build(wresolver *resolver, const char *const *names, size_t count)
 
     for (i = 0; i < count; i++) {
         wresolved_symbol *entry = &resolver->entries[i];
+        wshim_kind kind = WSHIM_KIND_FUNCTION;
+        const char *source = "unresolved";
 
         entry->symbol = strdup(names[i]);
         entry->lookup = strip_darwin_prefix(names[i]);
@@ -200,8 +203,20 @@ int resolver_build(wresolver *resolver, const char *const *names, size_t count)
             resolver_free(resolver);
             return WERR_INPUT;
         }
-        if (entry->lookup[0] != '\0') {
+        /*
+         * 先查宿主垫片：数据符号必须解析成变量地址，绝不能落到 dlsym 的
+         * 函数入口或陷阱桩，否则官方代码解引用时拿到的是代码字节。
+         */
+        if (shim_lookup(entry->symbol, &entry->address, &kind)) {
+            entry->shim_hit = true;
+            entry->shim_data = (kind == WSHIM_KIND_DATA);
+            source = (kind == WSHIM_KIND_DATA) ? "shim-data"
+                                               : "shim-function";
+        } else if (entry->lookup[0] != '\0') {
             entry->address = dlsym(RTLD_DEFAULT, entry->lookup);
+            if (entry->address != NULL) {
+                source = "dlsym";
+            }
         }
         entry->lib = 0;
         entry->lib_known = false;
@@ -215,9 +230,9 @@ int resolver_build(wresolver *resolver, const char *const *names, size_t count)
             return WERR_INPUT;
         }
         wlog_verbose("phase=resolver symbol=\"%s\" lookup=\"%s\""
-                     " status=%s address=0x%" PRIxPTR,
-                     entry->symbol, entry->lookup,
-                     entry->address != NULL ? "resolved" : "unresolved",
+                     " source=%s kind=%s address=0x%" PRIxPTR,
+                     entry->symbol, entry->lookup, source,
+                     entry->shim_data ? "data" : "function",
                      (uintptr_t)entry->address);
     }
     wlog_verbose("phase=resolver unique=%zu resolved=%zu trapped=%zu",

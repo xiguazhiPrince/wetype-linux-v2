@@ -476,3 +476,212 @@ done:
     }
     return result;
 }
+
+int macho_find_defined_symbol(const wmacho *m, const char *name,
+                              uint64_t *out_value)
+{
+    wsymtab_view view;
+    char alternate[WMACHO_SYMBOL_NAME_CAP];
+    const char *candidates[2];
+    size_t candidate_count = 1;
+    size_t name_length;
+    uint32_t i;
+    int result = WERR_INPUT;
+
+    if (m == NULL || name == NULL || out_value == NULL || name[0] == '\0') {
+        return WERR_INPUT;
+    }
+    memset(&view, 0, sizeof(view));
+    if (symtab_view_open(m, &view) != WERR_OK) {
+        return WERR_INPUT;
+    }
+
+    candidates[0] = name;
+    name_length = strlen(name);
+    if (name[0] == '_' && name_length > 1
+        && name_length - 1 < sizeof(alternate)) {
+        memcpy(alternate, name + 1, name_length);
+        candidates[candidate_count++] = alternate;
+    } else if (name[0] != '_' && name_length + 1 < sizeof(alternate)) {
+        alternate[0] = '_';
+        memcpy(alternate + 1, name, name_length + 1);
+        candidates[candidate_count++] = alternate;
+    }
+
+    for (i = 0; i < view.nsyms; i++) {
+        const uint8_t *entry = view.symbols + (size_t)i * NLIST_64_SIZE;
+        uint8_t type = entry[NLIST_64_TYPE_OFFSET];
+        uint32_t name_offset = util_u32le(entry);
+        const char *symbol_name;
+        const char *nul;
+        size_t length;
+        size_t c;
+        uint64_t value;
+
+        if ((type & N_STAB) != 0 || (type & N_TYPE) != N_SECT) {
+            continue;
+        }
+        if (name_offset >= view.strsize) {
+            continue;
+        }
+        symbol_name = (const char *)(view.strings + name_offset);
+        nul = memchr(symbol_name, '\0', view.strsize - name_offset);
+        if (nul == NULL) {
+            continue;
+        }
+        length = (size_t)(nul - symbol_name);
+        for (c = 0; c < candidate_count; c++) {
+            if (strlen(candidates[c]) == length
+                && memcmp(candidates[c], symbol_name, length) == 0) {
+                break;
+            }
+        }
+        if (c == candidate_count) {
+            continue;
+        }
+        value = util_u64le(entry + NLIST_64_VALUE_OFFSET);
+        if (value == 0) {
+            continue;
+        }
+        *out_value = value;
+        result = WERR_OK;
+        break;
+    }
+    symtab_view_close(&view);
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* 定义符号哈希索引（weak_bind 回落用）                                */
+/* ------------------------------------------------------------------ */
+
+static uint64_t index_name_hash(const char *name)
+{
+    uint64_t hash = 1469598103934665603ULL;
+
+    while (*name != '\0') {
+        hash ^= (unsigned char)*name++;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+void macho_defined_index_free(wdefined_index *index)
+{
+    if (index == NULL) {
+        return;
+    }
+    free(index->names);
+    free(index->values);
+    free(index->buckets);
+    free(index->strings);
+    memset(index, 0, sizeof(*index));
+}
+
+int macho_defined_index_build(const wmacho *m, wdefined_index *out)
+{
+    wsymtab_view view;
+    size_t count = 0;
+    size_t bucket_count = 64;
+    size_t i;
+
+    if (m == NULL || out == NULL) {
+        return WERR_INPUT;
+    }
+    memset(out, 0, sizeof(*out));
+    memset(&view, 0, sizeof(view));
+    if (symtab_view_open(m, &view) != WERR_OK) {
+        return WERR_INPUT;
+    }
+
+    for (i = 0; i < view.nsyms; i++) {
+        const uint8_t *entry = view.symbols + i * NLIST_64_SIZE;
+        uint8_t type = entry[NLIST_64_TYPE_OFFSET];
+
+        if ((type & N_STAB) == 0 && (type & N_TYPE) == N_SECT
+            && util_u64le(entry + NLIST_64_VALUE_OFFSET) != 0) {
+            count++;
+        }
+    }
+    out->names = calloc(count == 0 ? 1 : count, sizeof(char *));
+    out->values = calloc(count == 0 ? 1 : count, sizeof(uint64_t));
+    while (bucket_count < count * 2) {
+        bucket_count *= 2;
+    }
+    out->buckets = calloc(bucket_count, sizeof(size_t));
+    if (out->names == NULL || out->values == NULL || out->buckets == NULL) {
+        macho_defined_index_free(out);
+        symtab_view_close(&view);
+        return WERR_INPUT;
+    }
+    out->bucket_count = bucket_count;
+    /* 字符串表随后还要用；把所有权从 view 移走。 */
+    out->strings = (char *)view.strings;
+    view.strings = NULL;
+
+    for (i = 0; i < view.nsyms; i++) {
+        const uint8_t *entry = view.symbols + i * NLIST_64_SIZE;
+        uint8_t type = entry[NLIST_64_TYPE_OFFSET];
+        uint32_t name_offset = util_u32le(entry);
+        uint64_t value;
+        const char *name;
+        size_t slot;
+
+        if ((type & N_STAB) != 0 || (type & N_TYPE) != N_SECT) {
+            continue;
+        }
+        value = util_u64le(entry + NLIST_64_VALUE_OFFSET);
+        if (value == 0 || name_offset >= view.strsize) {
+            continue;
+        }
+        name = out->strings + name_offset;
+        if (memchr(name, '\0', view.strsize - name_offset) == NULL) {
+            continue;
+        }
+        slot = (size_t)(index_name_hash(name) & (bucket_count - 1));
+        while (out->buckets[slot] != 0) {
+            size_t index = out->buckets[slot] - 1;
+
+            /* 同名多定义（weak 合并）保留第一个。 */
+            if (strcmp(out->names[index], name) == 0) {
+                break;
+            }
+            slot = (slot + 1) & (bucket_count - 1);
+        }
+        if (out->buckets[slot] != 0) {
+            continue;
+        }
+        out->names[out->count] = (char *)name;
+        out->values[out->count] = value;
+        out->buckets[slot] = out->count + 1;
+        out->count++;
+    }
+    symtab_view_close(&view);
+    return WERR_OK;
+}
+
+bool macho_defined_index_find(const wdefined_index *index, const char *name,
+                              uint64_t *out_value)
+{
+    size_t slot;
+
+    if (index == NULL || name == NULL || index->bucket_count == 0
+        || index->count == 0) {
+        return false;
+    }
+    slot = (size_t)(index_name_hash(name) & (index->bucket_count - 1));
+    for (;;) {
+        size_t stored = index->buckets[slot];
+
+        if (stored == 0) {
+            return false;
+        }
+        if (strcmp(index->names[stored - 1], name) == 0) {
+            if (out_value != NULL) {
+                *out_value = index->values[stored - 1];
+            }
+            return true;
+        }
+        slot = (slot + 1) & (index->bucket_count - 1);
+    }
+}

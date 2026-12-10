@@ -19,6 +19,7 @@ void wlog_set_verbose(bool enabled);
 bool wlog_verbose_enabled(void);
 
 void wlog_error(const char *fmt, ...) WLOG_PRINTF_LIKE(1, 2);
+void wlog_warn(const char *fmt, ...) WLOG_PRINTF_LIKE(1, 2);
 void wlog_info(const char *fmt, ...) WLOG_PRINTF_LIKE(1, 2);
 void wlog_verbose(const char *fmt, ...) WLOG_PRINTF_LIKE(1, 2);
 

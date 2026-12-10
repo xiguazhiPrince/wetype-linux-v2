@@ -1,6 +1,7 @@
 #include "common/log.h"
 #include "common/util.h"
 #include "engine/call.h"
+#include "engine/init.h"
 #include "image/image.h"
 #include "macho/macho.h"
 #include "shim/resolver.h"
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
     const char *app;
@@ -19,21 +21,24 @@ typedef struct {
     const char *probe;
     const char *symbol;
     const char *init;
+    const char *engine_dir;
     bool json;
     bool verbose;
     bool init_given;
+    bool engine_dir_given;
 } options;
 
 typedef enum {
     CMD_LOAD = 0,
     CMD_BIND,
-    CMD_CALL
+    CMD_CALL,
+    CMD_INIT
 } wcommand;
 
 static void print_usage(FILE *stream)
 {
     fputs(
-        "wetype - WeType Mach-O image loader (S04)\n"
+        "wetype - WeType Mach-O image loader (S05)\n"
         "\n"
         "usage:\n"
         "  wetype load --app <WeType.app | Mach-O> [--arch x86_64|arm64]\n"
@@ -43,6 +48,9 @@ static void print_usage(FILE *stream)
         "  wetype call --app <WeType.app | Mach-O> <SYMBOL>\n"
         "              [--arch x86_64|arm64] [--json] [--verbose]\n"
         "              [--init none]\n"
+        "  wetype init --app <WeType.app | Mach-O>\n"
+        "              [--arch x86_64|arm64] [--json] [--verbose]\n"
+        "              [--engine-dir DIR]\n"
         "  wetype --help\n"
         "\n"
         "exit codes:\n"
@@ -178,6 +186,21 @@ static bool parse_options(int argc, char **argv, options *opt,
         if (strncmp(arg, "--init=", 7) == 0) {
             opt->init = arg + 7;
             opt->init_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--engine-dir") == 0) {
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--engine-dir"
+                           " detail=\"missing value\"");
+                return false;
+            }
+            opt->engine_dir = argv[++i];
+            opt->engine_dir_given = true;
+            continue;
+        }
+        if (strncmp(arg, "--engine-dir=", 13) == 0) {
+            opt->engine_dir = arg + 13;
+            opt->engine_dir_given = true;
             continue;
         }
         if (arg[0] != '-' && opt->symbol == NULL) {
@@ -736,6 +759,97 @@ done:
     return rc;
 }
 
+/* ------------------------------------------------------------------ */
+/* init（S05）                                                         */
+/* ------------------------------------------------------------------ */
+
+static void print_register_snapshot(const wcall_fault *fault)
+{
+    fprintf(stderr,
+            "REGS rax=0x%016" PRIx64 " rbx=0x%016" PRIx64
+            " rcx=0x%016" PRIx64 " rdx=0x%016" PRIx64 "\n"
+            "     rsi=0x%016" PRIx64 " rdi=0x%016" PRIx64
+            " rbp=0x%016" PRIx64 " rsp=0x%016" PRIx64 "\n"
+            "     r8=0x%016" PRIx64 " r9=0x%016" PRIx64
+            " r10=0x%016" PRIx64 " r11=0x%016" PRIx64 "\n"
+            "     r12=0x%016" PRIx64 " r13=0x%016" PRIx64
+            " r14=0x%016" PRIx64 " r15=0x%016" PRIx64 "\n",
+            fault->rax, fault->rbx, fault->rcx, fault->rdx, fault->rsi,
+            fault->rdi, fault->rbp, fault->rsp, fault->r8, fault->r9,
+            fault->r10, fault->r11, fault->r12, fault->r13, fault->r14,
+            fault->r15);
+}
+
+static int run_init(const options *opt)
+{
+    prepared_image prep;
+    wengine_init_result result;
+    char default_engine_path[4096];
+    const char *engine_path = opt->engine_dir;
+    int rc;
+
+    if (engine_path == NULL || engine_path[0] == '\0') {
+        if (!wengine_default_engine_path(default_engine_path,
+                                         sizeof(default_engine_path))) {
+            wlog_error("phase=init detail=\"cannot determine engine dir;"
+                       " use --engine-dir\"");
+            return WERR_INPUT;
+        }
+        engine_path = default_engine_path;
+    }
+
+    prepared_init(&prep);
+    rc = prepared_open(&prep, opt);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+
+    rc = wengine_initialize(&prep.macho, engine_path, &result);
+    if (rc == WERR_CALL) {
+        const wcall_fault *fault = wcall_last_fault();
+
+        fprintf(stderr, "SIGNAL sig=%d addr=0x%" PRIx64 " pc=0x%" PRIx64
+                " phase=%s\n", fault->sig, fault->addr, fault->pc,
+                fault->during_call ? "call" : "read");
+        print_register_snapshot(fault);
+        fflush(stderr);
+        goto done;
+    }
+    if (rc != WERR_OK) {
+        goto done;
+    }
+
+    if (opt->json) {
+        printf("{\"initialized\": true, \"ret\": %d}\n", result.ret);
+    } else {
+        fputs("S05 INIT OK\n", stdout);
+    }
+    if (fflush(stdout) != 0) {
+        int saved = errno;
+
+        wlog_error("phase=output fd=stdout errno=%d detail=\"%s\"",
+                   saved, strerror(saved));
+        rc = WERR_RESULT;
+        goto done;
+    }
+    wlog_info("phase=done initialized=1 address=0x%" PRIx64
+              " engine_path=\"%s\"",
+              result.address, result.engine_path);
+    rc = WERR_OK;
+
+done:
+    prepared_free(&prep);
+    /*
+     * 官方 initialize 会通过 __cxa_atexit 注册析构/清理回调，函数体就在
+     * 映像里。prepared_free 已经 munmap 掉映像，正常 return 会让 glibc
+     * 在退出时执行这些回调并跳到未映射地址（实测 SIGSEGV）。
+     * init 子命令的语义就是“跑完初始化并报告结果”，这里主动 _exit，
+     * 跳过进程级 atexit；stdout/stderr 已在上面的路径里显式 flush。
+     */
+    fflush(NULL);
+    _exit(rc);
+}
+
 int main(int argc, char **argv)
 {
     options opt;
@@ -757,6 +871,8 @@ int main(int argc, char **argv)
         command = CMD_BIND;
     } else if (strcmp(argv[1], "call") == 0) {
         command = CMD_CALL;
+    } else if (strcmp(argv[1], "init") == 0) {
+        command = CMD_INIT;
     } else {
         wlog_error("phase=args subcommand=\"%s\" detail=\"unknown subcommand\"",
                    argv[1]);
@@ -778,6 +894,21 @@ int main(int argc, char **argv)
             print_usage(stderr);
             return WERR_USAGE;
         }
+    } else if (command == CMD_INIT) {
+        if (opt.symbol != NULL) {
+            wlog_error("phase=args arg=\"%s\""
+                       " detail=\"init does not take a positional argument\"",
+                       opt.symbol);
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.init_given) {
+            wlog_error("phase=args key=--init"
+                       " detail=\"init is self-initializing; --init is not"
+                       " accepted\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
     } else {
         if (opt.symbol != NULL) {
             wlog_error("phase=args arg=\"%s\""
@@ -791,6 +922,12 @@ int main(int argc, char **argv)
             print_usage(stderr);
             return WERR_USAGE;
         }
+        if (opt.engine_dir_given) {
+            wlog_error("phase=args key=--engine-dir"
+                       " detail=\"只有 init 支持 --engine-dir\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
     }
 
     wlog_set_verbose(opt.verbose);
@@ -799,7 +936,9 @@ int main(int argc, char **argv)
         return run_load(&opt);
     case CMD_BIND:
         return run_bind(&opt);
-    default:
+    case CMD_CALL:
         return run_call(&opt);
+    default:
+        return run_init(&opt);
     }
 }

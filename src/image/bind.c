@@ -2,8 +2,10 @@
 
 #include "common/log.h"
 #include "common/util.h"
+#include "shim/data.h"
 
 #include <errno.h>
+#include <dlfcn.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +23,9 @@ typedef struct {
     uint64_t image_base;
     uint64_t image_end;
     int walk_error;
+    wdefined_index weak_index;
+    bool weak_index_ready;
+    bool weak_index_failed;
 } bind_ctx;
 
 static bool is_pagezero(const wsegment *seg)
@@ -75,6 +80,46 @@ static int append_record(wbind_stats *stats, uint64_t address,
     record->target_kind = (uint8_t)target_kind;
     record->target = target;
     return 0;
+}
+
+/*
+ * weak_bind 的 WEAK_LOOKUP 流里，很多符号根本不在 LC_SYMTAB 的未定义表
+ * （例如 libc++ 的 typeinfo 名字、静态库里被 weak_definition 合并的 RTTI）。
+ * dyld 对它们的语义是“搜索所有已加载映像”：先主程序自己，再其他映像；
+ * 都找不到才写 0。按这个顺序回落。
+ */
+static bool resolve_weak_fallback(bind_ctx *ctx, const char *symbol,
+                                  int64_t addend, uint64_t *out)
+{
+    uint64_t in_image = 0;
+    void *host = NULL;
+    char lookup[WMACHO_SYMBOL_NAME_CAP];
+
+    if (!ctx->weak_index_ready && !ctx->weak_index_failed) {
+        if (macho_defined_index_build(ctx->m, &ctx->weak_index) == WERR_OK) {
+            ctx->weak_index_ready = true;
+        } else {
+            ctx->weak_index_failed = true;
+        }
+    }
+    if (ctx->weak_index_ready
+        && macho_defined_index_find(&ctx->weak_index, symbol, &in_image)) {
+        *out = in_image + (uint64_t)addend;
+        return true;
+    }
+    if (shim_weak_lookup(symbol, &host)) {
+        *out = (uint64_t)(uintptr_t)host + (uint64_t)addend;
+        return true;
+    }
+    if (resolver_normalize(symbol, lookup, sizeof(lookup))
+        && lookup[0] != '\0') {
+        host = dlsym(RTLD_DEFAULT, lookup);
+        if (host != NULL) {
+            *out = (uint64_t)(uintptr_t)host + (uint64_t)addend;
+            return true;
+        }
+    }
+    return false;
 }
 
 static int bind_visit(void *opaque, int stream, uint32_t seg_index,
@@ -155,6 +200,31 @@ static int bind_visit(void *opaque, int stream, uint32_t seg_index,
                 + (uint64_t)addend;
             target_kind = TARGET_RESOLVED;
             stats->resolved_slots++;
+        } else if (entry != NULL && entry->trap_addr != 0) {
+            /*
+             * weak 未命中时 dyld 会写 0（弱符号允许缺失）。但本映像里
+             * __Znwm/__Znam/__ZdaPv 这类符号同时出现在 bind 与 weak_bind
+             * 流里：先绑好的陷阱桩会被后跑的 weak 覆盖成 0，调用时直接
+             * 跳到地址 0，既没有符号名也没有诊断。保留陷阱桩可以让下一次
+             * 调用精确报出缺失符号。
+             */
+            target = entry->trap_addr;
+            target_kind = TARGET_TRAP;
+            stats->trap_slots++;
+            wlog_warn("phase=bind stream=weak symbol=\"%s\""
+                      " status=unresolved"
+                      " detail=\"保留陷阱桩而不是写 0\"", symbol);
+        } else if (resolve_weak_fallback(ctx, symbol, addend, &target)) {
+            /*
+             * 不在未定义符号表里的 weak_bind（dyld 的 WEAK_LOOKUP 流）。
+             * dyld 会搜索所有已加载映像，包括主程序自己；这里按同样顺序
+             * 尝试：本映像 weak 定义 → 宿主 typeinfo 名字合成 → dlsym。
+             */
+            target_kind = TARGET_RESOLVED;
+            stats->resolved_slots++;
+            wlog_verbose("phase=bind stream=weak symbol=\"%s\""
+                         " status=resolved target=0x%" PRIx64
+                         " source=weak-fallback", symbol, target);
         } else {
             target = 0;
             target_kind = TARGET_ZERO;
@@ -227,10 +297,12 @@ int image_bind_all(const wimage *image, const wmacho *m,
     for (stream = WMACHO_BIND_BIND; stream <= WMACHO_BIND_LAZY; stream++) {
         rc = macho_walk_bind(m, stream, bind_visit, &ctx);
         if (rc != WERR_OK) {
+            macho_defined_index_free(&ctx.weak_index);
             image_bind_stats_free(out);
             return rc;
         }
     }
+    macho_defined_index_free(&ctx.weak_index);
     if (out->write_outside_image != 0) {
         wlog_error("phase=bind write_outside_image=%" PRIu64
                    " detail=\"存在越界绑定写入\"",

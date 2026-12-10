@@ -30,6 +30,26 @@ typedef struct {
     uint64_t addr;
     uint64_t pc;
     bool during_call;           /* true=函数执行中，false=读取返回值时 */
+    /*
+     * 触发信号时的通用寄存器快照。S05 的初始化崩溃需要按“哪个字段被当成
+     * 指针解引用”定位，只有 pc 不够用。
+     */
+    uint64_t rax;
+    uint64_t rbx;
+    uint64_t rcx;
+    uint64_t rdx;
+    uint64_t rsi;
+    uint64_t rdi;
+    uint64_t rbp;
+    uint64_t rsp;
+    uint64_t r8;
+    uint64_t r9;
+    uint64_t r10;
+    uint64_t r11;
+    uint64_t r12;
+    uint64_t r13;
+    uint64_t r14;
+    uint64_t r15;
 } wcall_fault;
 
 /*
@@ -44,6 +64,14 @@ typedef struct {
  * 必须由调用方保证 address 已完成 rebase/bind 且映像仍然映射。
  */
 int wcall_cstring(uint64_t address, wcall_result *out);
+
+/*
+ * 在同一个信号保护窗口里执行 `int (*)(void *)`，把返回值写入 *out_ret。
+ * 返回 WERR_OK 表示调用正常返回；WERR_CALL 表示触发信号（细节见
+ * wcall_last_fault）。用于 `wxime_initialize(config)` 这类
+ * “一个指针参数、返回值是 int/void” 的入口。
+ */
+int wcall_int_arg(uint64_t address, void *arg, int *out_ret);
 
 const wcall_fault *wcall_last_fault(void);
 

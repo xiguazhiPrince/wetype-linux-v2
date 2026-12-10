@@ -68,6 +68,22 @@ static void wguard_handler(int sig, siginfo_t *info, void *context)
         const ucontext_t *uc = (const ucontext_t *)context;
 
         g_fault.pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+        g_fault.rax = (uint64_t)uc->uc_mcontext.gregs[REG_RAX];
+        g_fault.rbx = (uint64_t)uc->uc_mcontext.gregs[REG_RBX];
+        g_fault.rcx = (uint64_t)uc->uc_mcontext.gregs[REG_RCX];
+        g_fault.rdx = (uint64_t)uc->uc_mcontext.gregs[REG_RDX];
+        g_fault.rsi = (uint64_t)uc->uc_mcontext.gregs[REG_RSI];
+        g_fault.rdi = (uint64_t)uc->uc_mcontext.gregs[REG_RDI];
+        g_fault.rbp = (uint64_t)uc->uc_mcontext.gregs[REG_RBP];
+        g_fault.rsp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+        g_fault.r8 = (uint64_t)uc->uc_mcontext.gregs[REG_R8];
+        g_fault.r9 = (uint64_t)uc->uc_mcontext.gregs[REG_R9];
+        g_fault.r10 = (uint64_t)uc->uc_mcontext.gregs[REG_R10];
+        g_fault.r11 = (uint64_t)uc->uc_mcontext.gregs[REG_R11];
+        g_fault.r12 = (uint64_t)uc->uc_mcontext.gregs[REG_R12];
+        g_fault.r13 = (uint64_t)uc->uc_mcontext.gregs[REG_R13];
+        g_fault.r14 = (uint64_t)uc->uc_mcontext.gregs[REG_R14];
+        g_fault.r15 = (uint64_t)uc->uc_mcontext.gregs[REG_R15];
     }
 #endif
     (void)context;
@@ -317,4 +333,44 @@ int wcall_cstring(uint64_t address, wcall_result *out)
     g_guard_active = 0;
     wguard_restore(&guard);
     return rc;
+}
+
+int wcall_int_arg(uint64_t address, void *arg, int *out_ret)
+{
+    wguard guard;
+
+    if (out_ret == NULL) {
+        return WERR_INPUT;
+    }
+    *out_ret = 0;
+    memset(&g_fault, 0, sizeof(g_fault));
+    g_inside_call = 1;
+    g_guard_active = 1;
+
+    if (wguard_install(&guard) != 0) {
+        g_guard_active = 0;
+        g_inside_call = 0;
+        return WERR_CALL;
+    }
+
+    if (sigsetjmp(g_return_point, 1) != 0) {
+        g_guard_active = 0;
+        g_inside_call = 0;
+        wguard_restore(&guard);
+        wlog_verbose("phase=call signal=%d addr=0x%" PRIx64 " pc=0x%" PRIx64
+                     " where=%s", g_fault.sig, g_fault.addr, g_fault.pc,
+                     g_fault.during_call ? "call" : "read");
+        return WERR_CALL;
+    }
+
+    {
+        int (*function)(void *) = (int (*)(void *))(uintptr_t)address;
+
+        *out_ret = function(arg);
+    }
+
+    g_inside_call = 0;
+    g_guard_active = 0;
+    wguard_restore(&guard);
+    return WERR_OK;
 }

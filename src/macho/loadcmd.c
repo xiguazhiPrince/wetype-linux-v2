@@ -242,6 +242,30 @@ int macho_parse_thin_slice(wmacho *m, uint64_t slice_offset, uint64_t slice_size
             seg->maxprot = util_u32le(cmds + pos + 56);
             seg->initprot = util_u32le(cmds + pos + 60);
             seg->nsects = nsects;
+            {
+                size_t s;
+
+                for (s = 0; s < nsects; s++) {
+                    const uint8_t *sect = cmds + pos + SEGMENT_COMMAND_64_SIZE
+                        + s * SECTION_64_SIZE;
+                    wsection *out;
+
+                    if (m->nsections >= WMACHO_MAX_SECTIONS) {
+                        wlog_verbose("phase=parse detail=\"section table"
+                                     " truncated at %u\"",
+                                     (unsigned)WMACHO_MAX_SECTIONS);
+                        break;
+                    }
+                    out = &m->sections[m->nsections++];
+                    memset(out, 0, sizeof(*out));
+                    memcpy(out->name, sect, 16);
+                    memcpy(out->segment, sect + 16, 16);
+                    out->addr = util_u64le(sect + 32);
+                    out->size = util_u64le(sect + 40);
+                    out->offset = util_u32le(sect + 48);
+                    out->flags = util_u32le(sect + 64);
+                }
+            }
 
             /*
              * 段的 fileoff 相对切片起点；这里只和 slice_size 比较，
@@ -409,5 +433,34 @@ parse_fail:
                slice_offset, detail != NULL ? detail : "invalid Mach-O");
     free(cmds);
     m->nsegments = 0;
+    return WERR_INPUT;
+}
+
+int macho_find_section(const wmacho *m, const char *segment,
+                       const char *section, uint64_t *out_addr,
+                       uint64_t *out_size, uint32_t *out_offset)
+{
+    size_t i;
+
+    if (m == NULL || segment == NULL || section == NULL) {
+        return WERR_INPUT;
+    }
+    for (i = 0; i < m->nsections; i++) {
+        const wsection *candidate = &m->sections[i];
+
+        if (strcmp(candidate->name, section) == 0
+            && strcmp(candidate->segment, segment) == 0) {
+            if (out_addr != NULL) {
+                *out_addr = candidate->addr;
+            }
+            if (out_size != NULL) {
+                *out_size = candidate->size;
+            }
+            if (out_offset != NULL) {
+                *out_offset = candidate->offset;
+            }
+            return WERR_OK;
+        }
+    }
     return WERR_INPUT;
 }

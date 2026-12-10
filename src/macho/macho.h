@@ -11,6 +11,7 @@
 #define WMACHO_DEFAULT_ARCH "x86_64"
 #define WMACHO_MAX_DYLIBS 128
 #define WMACHO_DYLIB_NAME_CAP 512
+#define WMACHO_MAX_SECTIONS 128
 
 /* 与 CLI 退出码一致。 */
 typedef enum {
@@ -35,6 +36,16 @@ typedef struct {
     uint32_t maxprot;
     uint32_t nsects;
 } wsegment;
+
+/* LC_SEGMENT_64 里的 section_64（只保留本阶段需要的字段）。 */
+typedef struct {
+    char name[WMACHO_SEGNAME_CAP];
+    char segment[WMACHO_SEGNAME_CAP];
+    uint64_t addr;
+    uint64_t size;
+    uint32_t offset; /* 相对切片起点 */
+    uint32_t flags;
+} wsection;
 
 /* LC_DYLD_INFO / LC_DYLD_INFO_ONLY，偏移均相对切片起点。 */
 typedef struct {
@@ -90,6 +101,8 @@ typedef struct {
     bool is_fat;
     wsegment segments[WMACHO_MAX_SEGMENTS];
     size_t nsegments;
+    wsection sections[WMACHO_MAX_SECTIONS];
+    size_t nsections;
     wdyld_info dyld_info;
     wsymtab_info symtab;
     /*
@@ -132,6 +145,52 @@ void macho_undefined_free(wundefined_list *list);
  * 返回 WERR_OK / WERR_INPUT（未找到、地址越出 __TEXT 或符号表损坏）。
  */
 int macho_find_export(const wmacho *m, const char *name, wmacho_symbol *out);
+
+/*
+ * 在 LC_SYMTAB 里找本映像的任一定义符号（N_SECT，外部或本地都接受），
+ * 返回 n_value。给 weak_bind 的“弱定义回落到自身”语义用：dyld 的
+ * BIND_SPECIAL_DYLIB_WEAK_LOOKUP 会搜索所有已加载映像（含主程序自己），
+ * 因此本映像里已有的 weak_definition 应当绑到它自己的地址，而不是写 0。
+ */
+int macho_find_defined_symbol(const wmacho *m, const char *name,
+                              uint64_t *out_value);
+
+/*
+ * 本映像定义符号（N_SECT，外部 + 本地）的名字索引。weak_bind 的回落
+ * 需要按名字查很多次，逐个调 macho_find_defined_symbol 会把符号表重读
+ * 上千遍；这里一次读入、建哈希，查找 O(1)。
+ */
+typedef struct {
+    char **names;      /* 指向 strings 内部 */
+    uint64_t *values;
+    size_t count;
+    size_t *buckets;   /* 下标 + 1；0 为空 */
+    size_t bucket_count;
+    char *strings;     /* 持有符号字符串表 */
+} wdefined_index;
+
+int macho_defined_index_build(const wmacho *m, wdefined_index *out);
+bool macho_defined_index_find(const wdefined_index *index, const char *name,
+                              uint64_t *out_value);
+void macho_defined_index_free(wdefined_index *index);
+
+/*
+ * 在 LC_DYLD_INFO 的 export trie 里查找导出符号，返回它的绝对地址
+ * （__TEXT.vmaddr + trie 里的 vmoff；本映像 slide=0）。
+ *
+ * 名字可以带或不带前导 '_'：trie 里存的是 C 名（不带下划线）。
+ * 返回 WERR_OK / WERR_INPUT（trie 不存在、损坏或没有该符号）。
+ */
+int macho_find_export_trie(const wmacho *m, const char *name,
+                           uint64_t *out_value);
+
+/*
+ * 按 (段名, 节名) 查 section 的 vmaddr 与 size（例如
+ * "__DATA_CONST"/"__mod_init_func"）。返回 WERR_OK / WERR_INPUT。
+ */
+int macho_find_section(const wmacho *m, const char *segment,
+                       const char *section, uint64_t *out_addr,
+                       uint64_t *out_size, uint32_t *out_offset);
 
 /* dyld info 指令流种类。 */
 enum {
