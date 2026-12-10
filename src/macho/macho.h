@@ -20,7 +20,9 @@ typedef enum {
     WERR_ARCH = 4,
     WERR_MAP = 5,
     WERR_BIND = 6,
-    WERR_TRAP = 7
+    WERR_TRAP = 7,
+    WERR_CALL = 8,   /* 调用官方机器码期间触发了信号 */
+    WERR_RESULT = 9  /* 返回值不可用 */
 } werr;
 
 typedef struct {
@@ -63,6 +65,17 @@ typedef struct {
     char **names;
     size_t count;
 } wundefined_list;
+
+#define WMACHO_SYMBOL_NAME_CAP 512
+
+/* 外部定义符号（N_SECT | N_EXT）查询结果。 */
+typedef struct {
+    char name[WMACHO_SYMBOL_NAME_CAP]; /* 字符串表里的原始名字，含前导 '_' */
+    uint64_t value;    /* n_value，绝对 vmaddr；slide=0 时可直接作为函数地址 */
+    uint8_t type;      /* n_type */
+    uint8_t section;   /* n_sect（1 起） */
+    const char *segment; /* 所在段名，指向 wmacho->segments[i].name */
+} wmacho_symbol;
 
 typedef struct {
     int fd;
@@ -112,6 +125,13 @@ int macho_parse_thin_slice(wmacho *m, uint64_t slice_offset, uint64_t slice_size
  */
 int macho_read_undefined(const wmacho *m, wundefined_list *out);
 void macho_undefined_free(wundefined_list *list);
+
+/*
+ * 在 LC_SYMTAB 中查找外部定义符号，名字允许带或不带前导 '_'。
+ * 只接受 N_SECT 且 N_EXT 的符号，且 n_value 必须落在 __TEXT 段内。
+ * 返回 WERR_OK / WERR_INPUT（未找到、地址越出 __TEXT 或符号表损坏）。
+ */
+int macho_find_export(const wmacho *m, const char *name, wmacho_symbol *out);
 
 /* dyld info 指令流种类。 */
 enum {

@@ -16,6 +16,7 @@ WETYPE_SRCS := \
 	src/image/map.c \
 	src/image/rebase.c \
 	src/image/bind.c \
+	src/engine/call.c \
 	src/shim/resolver.c \
 	src/shim/trap.c \
 	cli/main.c

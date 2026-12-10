@@ -1,5 +1,6 @@
 #include "common/log.h"
 #include "common/util.h"
+#include "engine/call.h"
 #include "image/image.h"
 #include "macho/macho.h"
 #include "shim/resolver.h"
@@ -16,26 +17,39 @@ typedef struct {
     const char *arch;
     const char *dump_binds;
     const char *probe;
+    const char *symbol;
+    const char *init;
     bool json;
     bool verbose;
+    bool init_given;
 } options;
+
+typedef enum {
+    CMD_LOAD = 0,
+    CMD_BIND,
+    CMD_CALL
+} wcommand;
 
 static void print_usage(FILE *stream)
 {
     fputs(
-        "wetype - WeType Mach-O image loader (S03)\n"
+        "wetype - WeType Mach-O image loader (S04)\n"
         "\n"
         "usage:\n"
         "  wetype load --app <WeType.app | Mach-O> [--arch x86_64|arm64]\n"
         "              [--json] [--verbose]\n"
         "  wetype bind --app <WeType.app | Mach-O> [--arch x86_64|arm64]\n"
         "              [--json] [--verbose] [--dump-binds FILE] [--probe SYM]\n"
+        "  wetype call --app <WeType.app | Mach-O> <SYMBOL>\n"
+        "              [--arch x86_64|arm64] [--json] [--verbose]\n"
+        "              [--init none]\n"
         "  wetype --help\n"
         "\n"
         "exit codes:\n"
         "  0 success, 2 usage error, 3 invalid input,\n"
         "  4 unsupported architecture, 5 mapping failure,\n"
-        "  6 binding failure, 7 trap triggered\n",
+        "  6 binding failure, 7 trap triggered,\n"
+        "  8 signal during call, 9 invalid return value\n",
         stream);
 }
 
@@ -152,6 +166,24 @@ static bool parse_options(int argc, char **argv, options *opt,
             opt->probe = arg + 8;
             continue;
         }
+        if (strcmp(arg, "--init") == 0) {
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--init detail=\"missing value\"");
+                return false;
+            }
+            opt->init = argv[++i];
+            opt->init_given = true;
+            continue;
+        }
+        if (strncmp(arg, "--init=", 7) == 0) {
+            opt->init = arg + 7;
+            opt->init_given = true;
+            continue;
+        }
+        if (arg[0] != '-' && opt->symbol == NULL) {
+            opt->symbol = arg;
+            continue;
+        }
         wlog_error("phase=args arg=\"%s\" detail=\"unknown option\"", arg);
         return false;
     }
@@ -163,6 +195,9 @@ static bool parse_options(int argc, char **argv, options *opt,
     if (opt->arch == NULL || opt->arch[0] == '\0') {
         wlog_error("phase=args key=--arch detail=\"empty architecture name\"");
         return false;
+    }
+    if (opt->init == NULL) {
+        opt->init = "none";
     }
     return true;
 }
@@ -384,105 +419,136 @@ static int write_bind_dump(const char *path, const wbind_stats *bind)
     return WERR_OK;
 }
 
-static int run_bind(const options *opt)
-{
-    char binary[4096];
+/* ------------------------------------------------------------------ */
+/* 共享准备流程（S02 映射 + S03 rebase/bind）                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
     wmacho macho;
     wimage image;
     wundefined_list undefined;
     wresolver resolver;
     wtrap_table traps;
-    wbind_stats bind_stats;
-    wrebase_stats rebase_stats;
+    wbind_stats bind;
+    wrebase_stats rebase;
+} prepared_image;
+
+static void prepared_init(prepared_image *prep)
+{
+    memset(prep, 0, sizeof(*prep));
+    prep->macho.fd = -1;
+}
+
+/* 无论准备到哪一步失败都可以调用；各模块的释放函数对空表安全。 */
+static void prepared_free(prepared_image *prep)
+{
+    image_bind_stats_free(&prep->bind);
+    trap_free(&prep->traps);
+    resolver_free(&prep->resolver);
+    macho_undefined_free(&prep->undefined);
+    (void)image_unmap(&prep->image);
+    macho_close(&prep->macho);
+}
+
+/*
+ * 打开映像 → 按段映射 → 解析导入符号 → 安装陷阱桩 → rebase → 急切绑定。
+ * bind 与 call 共用这条流水线，让“能调用的前提”只有一份实现。
+ */
+static int prepared_open(prepared_image *prep, const options *opt)
+{
+    char binary[4096];
     size_t i;
     int rc;
-
-    memset(&macho, 0, sizeof(macho));
-    macho.fd = -1;
-    memset(&undefined, 0, sizeof(undefined));
-    memset(&traps, 0, sizeof(traps));
-    memset(&bind_stats, 0, sizeof(bind_stats));
-    memset(&rebase_stats, 0, sizeof(rebase_stats));
-    resolver_init(&resolver);
-    image_init(&image);
 
     if (!util_path_resolve_app(opt->app, binary, sizeof(binary))) {
         return WERR_INPUT;
     }
-    rc = macho_open(binary, opt->arch, &macho);
+    rc = macho_open(binary, opt->arch, &prep->macho);
     if (rc != WERR_OK) {
-        macho_close(&macho);
         return rc;
     }
-    if (!macho.dyld_info.present || !macho.symtab.present) {
+    if (!prep->macho.dyld_info.present || !prep->macho.symtab.present) {
         wlog_error("phase=bind detail=\"映像缺少 LC_DYLD_INFO 或 LC_SYMTAB\"");
-        macho_close(&macho);
         return WERR_INPUT;
     }
 
-    rc = image_map(&image, &macho);
+    rc = image_map(&prep->image, &prep->macho);
     if (rc == WERR_OK) {
-        rc = image_verify(&image, &macho);
+        rc = image_verify(&prep->image, &prep->macho);
     }
     if (rc != WERR_OK) {
-        goto done;
+        return rc;
     }
 
-    rc = macho_read_undefined(&macho, &undefined);
+    rc = macho_read_undefined(&prep->macho, &prep->undefined);
     if (rc != WERR_OK) {
-        goto done;
+        return rc;
     }
-    rc = resolver_build(&resolver, (const char *const *)undefined.names,
-                        undefined.count);
+    rc = resolver_build(&prep->resolver,
+                        (const char *const *)prep->undefined.names,
+                        prep->undefined.count);
     if (rc != WERR_OK) {
-        goto done;
+        return rc;
     }
 
-    rc = trap_init(&traps, resolver_trapped_count(&resolver));
+    rc = trap_init(&prep->traps, resolver_trapped_count(&prep->resolver));
     if (rc != WERR_OK) {
-        goto done;
+        return rc;
     }
-    for (i = 0; i < resolver.count; i++) {
-        wresolved_symbol *entry = &resolver.entries[i];
+    for (i = 0; i < prep->resolver.count; i++) {
+        wresolved_symbol *entry = &prep->resolver.entries[i];
         size_t index;
         uint64_t address;
 
         if (entry->address != NULL) {
             continue;
         }
-        index = traps.count;
-        rc = trap_install(&traps, entry->symbol, &address);
+        index = prep->traps.count;
+        rc = trap_install(&prep->traps, entry->symbol, &address);
         if (rc != WERR_OK) {
-            goto done;
+            return rc;
         }
         entry->trap_addr = address;
         entry->trap_index = index;
     }
-    rc = trap_seal(&traps);
+    rc = trap_seal(&prep->traps);
     if (rc != WERR_OK) {
-        goto done;
+        return rc;
     }
-    trap_set_macho(&traps, &macho);
+    trap_set_macho(&prep->traps, &prep->macho);
 
-    rc = image_rebase(&image, &macho, &rebase_stats);
+    rc = image_rebase(&prep->image, &prep->macho, &prep->rebase);
     if (rc != WERR_OK) {
-        goto done;
+        return rc;
     }
-    rc = image_bind_all(&image, &macho, &resolver, &traps, &bind_stats);
+    rc = image_bind_all(&prep->image, &prep->macho, &prep->resolver,
+                        &prep->traps, &prep->bind);
     if (rc != WERR_OK) {
-        goto done;
+        return rc;
     }
-    if (bind_stats.write_outside_image != 0
-        || rebase_stats.targets_outside_image != 0
-        || rebase_stats.slots_outside_segment != 0) {
-        rc = WERR_BIND;
+    if (prep->bind.write_outside_image != 0
+        || prep->rebase.targets_outside_image != 0
+        || prep->rebase.slots_outside_segment != 0) {
+        return WERR_BIND;
+    }
+    return WERR_OK;
+}
+
+static int run_bind(const options *opt)
+{
+    prepared_image prep;
+    int rc;
+
+    prepared_init(&prep);
+    rc = prepared_open(&prep, opt);
+    if (rc != WERR_OK) {
         goto done;
     }
 
     if (opt->json) {
-        print_bind_json(&macho, &resolver, &rebase_stats, &bind_stats);
+        print_bind_json(&prep.macho, &prep.resolver, &prep.rebase, &prep.bind);
     } else {
-        print_bind_human(&macho, &resolver, &rebase_stats, &bind_stats);
+        print_bind_human(&prep.macho, &prep.resolver, &prep.rebase, &prep.bind);
     }
     if (fflush(stdout) != 0) {
         int saved = errno;
@@ -494,14 +560,15 @@ static int run_bind(const options *opt)
     }
 
     if (opt->dump_binds != NULL) {
-        rc = write_bind_dump(opt->dump_binds, &bind_stats);
+        rc = write_bind_dump(opt->dump_binds, &prep.bind);
         if (rc != WERR_OK) {
             goto done;
         }
     }
 
     if (opt->probe != NULL) {
-        const wresolved_symbol *entry = resolver_find(&resolver, opt->probe);
+        const wresolved_symbol *entry =
+            resolver_find(&prep.resolver, opt->probe);
 
         if (entry == NULL) {
             fprintf(stderr, "PROBE symbol=%s status=unknown"
@@ -533,12 +600,139 @@ static int run_bind(const options *opt)
     rc = WERR_OK;
 
 done:
-    image_bind_stats_free(&bind_stats);
-    trap_free(&traps);
-    resolver_free(&resolver);
-    macho_undefined_free(&undefined);
-    (void)image_unmap(&image);
-    macho_close(&macho);
+    prepared_free(&prep);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* call（S04）                                                         */
+/* ------------------------------------------------------------------ */
+
+/* 对外展示的符号名去掉 Mach-O 的前导下划线。 */
+static const char *symbol_display_name(const char *name)
+{
+    return (name[0] == '_') ? name + 1 : name;
+}
+
+static void print_call_success(const options *opt, const wmacho_symbol *symbol,
+                               const wcall_result *result)
+{
+    if (opt->json) {
+        fputs("{\"symbol\": ", stdout);
+        json_string(stdout, symbol_display_name(symbol->name));
+        fputs(", \"result\": ", stdout);
+        json_string(stdout, result->text);
+        fputs("}\n", stdout);
+        return;
+    }
+    printf("%s\n", result->text);
+}
+
+/* 把已读到的前缀渲染成 "30 2e 34" 形式的十六进制预览。 */
+static void format_preview(const wcall_result *result, char *out,
+                           size_t out_size)
+{
+    size_t i;
+    size_t used = 0;
+
+    if (result->preview_length == 0) {
+        snprintf(out, out_size, "none");
+        return;
+    }
+    out[0] = '\0';
+    for (i = 0; i < result->preview_length && used + 3 < out_size; i++) {
+        int written = snprintf(out + used, out_size - used, "%s%02x",
+                               (i == 0) ? "" : " ",
+                               (unsigned)result->preview[i]);
+
+        if (written <= 0) {
+            break;
+        }
+        used += (size_t)written;
+    }
+}
+
+static void print_call_failure(const wmacho_symbol *symbol,
+                               const wcall_result *result)
+{
+    char preview[WCALL_PREVIEW * 3 + 1];
+
+    format_preview(result, preview, sizeof(preview));
+    fprintf(stderr, "RESULT symbol=%s ptr=0x%" PRIx64 " length=%zu"
+            " detail=\"%s\" preview=%s\n",
+            symbol_display_name(symbol->name), result->result, result->length,
+            result->invalid != NULL ? result->invalid : "unknown", preview);
+    fflush(stderr);
+}
+
+static int run_call(const options *opt)
+{
+    prepared_image prep;
+    wmacho_symbol symbol;
+    wcall_result result;
+    int rc;
+
+    if (strcmp(opt->init, "none") != 0) {
+        if (strcmp(opt->init, "all") == 0) {
+            wlog_error("phase=init value=all"
+                       " detail=\"初始化器执行由 S05 提供，本阶段只接受 none\"");
+            fflush(stderr);
+            fprintf(stderr, "S05 才会执行 __mod_init_func；当前只支持"
+                    " --init none\n");
+        } else {
+            wlog_error("phase=args key=--init value=\"%s\""
+                       " detail=\"--init 只接受 none 或 all\"", opt->init);
+        }
+        return WERR_USAGE;
+    }
+
+    prepared_init(&prep);
+    rc = prepared_open(&prep, opt);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+
+    rc = macho_find_export(&prep.macho, opt->symbol, &symbol);
+    if (rc != WERR_OK) {
+        goto done;
+    }
+
+    wlog_verbose("phase=call symbol=%s address=0x%" PRIx64 " segment=%s",
+                 symbol.name, symbol.value, symbol.segment);
+
+    rc = wcall_cstring(symbol.value, &result);
+    if (rc == WERR_CALL) {
+        const wcall_fault *fault = wcall_last_fault();
+
+        fprintf(stderr, "SIGNAL sig=%d addr=0x%" PRIx64 " pc=0x%" PRIx64
+                " phase=%s\n", fault->sig, fault->addr, fault->pc,
+                fault->during_call ? "call" : "read");
+        fflush(stderr);
+        goto done;
+    }
+    if (rc != WERR_OK) {
+        print_call_failure(&symbol, &result);
+        goto done;
+    }
+
+    wlog_verbose("phase=call symbol=%s address=0x%" PRIx64 " result=0x%" PRIx64
+                 " length=%zu", symbol.name, symbol.value, result.result,
+                 result.length);
+    print_call_success(opt, &symbol, &result);
+    if (fflush(stdout) != 0) {
+        int saved = errno;
+
+        wlog_error("phase=output fd=stdout errno=%d detail=\"%s\"",
+                   saved, strerror(saved));
+        rc = WERR_RESULT;
+        goto done;
+    }
+    wlog_info("phase=done symbol=%s address=0x%" PRIx64 " length=%zu",
+              symbol_display_name(symbol.name), symbol.value, result.length);
+    rc = WERR_OK;
+
+done:
+    prepared_free(&prep);
     return rc;
 }
 
@@ -546,7 +740,7 @@ int main(int argc, char **argv)
 {
     options opt;
     bool want_help = false;
-    bool bind_command;
+    wcommand command;
 
     if (argc < 2) {
         wlog_error("phase=args detail=\"missing subcommand\"");
@@ -558,9 +752,11 @@ int main(int argc, char **argv)
         return WERR_OK;
     }
     if (strcmp(argv[1], "load") == 0) {
-        bind_command = false;
+        command = CMD_LOAD;
     } else if (strcmp(argv[1], "bind") == 0) {
-        bind_command = true;
+        command = CMD_BIND;
+    } else if (strcmp(argv[1], "call") == 0) {
+        command = CMD_CALL;
     } else {
         wlog_error("phase=args subcommand=\"%s\" detail=\"unknown subcommand\"",
                    argv[1]);
@@ -576,6 +772,34 @@ int main(int argc, char **argv)
         return WERR_OK;
     }
 
+    if (command == CMD_CALL) {
+        if (opt.symbol == NULL) {
+            wlog_error("phase=args detail=\"call 需要一个符号名\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+    } else {
+        if (opt.symbol != NULL) {
+            wlog_error("phase=args arg=\"%s\""
+                       " detail=\"该子命令不接受位置参数\"", opt.symbol);
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.init_given) {
+            wlog_error("phase=args key=--init"
+                       " detail=\"只有 call 支持 --init\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+    }
+
     wlog_set_verbose(opt.verbose);
-    return bind_command ? run_bind(&opt) : run_load(&opt);
+    switch (command) {
+    case CMD_LOAD:
+        return run_load(&opt);
+    case CMD_BIND:
+        return run_bind(&opt);
+    default:
+        return run_call(&opt);
+    }
 }

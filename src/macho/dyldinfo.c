@@ -321,7 +321,14 @@ static int walk_bind_blob(const wmacho *m, int stream, const uint8_t *data,
         case 0x90: /* DO_BIND */
             count = 1;
             skip = 0;
-            advance = false;
+            /*
+             * dyld 的每一个 DO_BIND 变体都会在绑定后前进一个指针宽度：
+             * DO_BIND 走 8 字节，DO_BIND_ADD_ADDR_* 走 8+delta，
+             * DO_BIND_ULEB_TIMES_SKIPPING_ULEB 每项走 8+skip。
+             * 这里漏掉步进会让连续 DO_BIND 全部落到同一个槽位，
+             * 其余槽位保持 0（S04 里表现为 GOT 解引用空指针）。
+             */
+            advance = true;
             break;
         case 0xa0: /* DO_BIND_ADD_ADDR_ULEB */
             if (!read_uleb(&p, end, &delta)) {

@@ -13,6 +13,20 @@
 #define N_TYPE 0x0eu
 #define N_EXT 0x01u
 #define N_UNDF 0x00u
+#define N_SECT 0x0eu
+
+/* nlist_64 字段偏移：n_un.n_strx(0) n_type(4) n_sect(5) n_desc(6) n_value(8)。 */
+#define NLIST_64_TYPE_OFFSET 4u
+#define NLIST_64_SECT_OFFSET 5u
+#define NLIST_64_VALUE_OFFSET 8u
+
+/* 一张已读入内存的 LC_SYMTAB 视图。 */
+typedef struct {
+    uint8_t *symbols;
+    uint8_t *strings;
+    uint32_t nsyms;
+    uint32_t strsize;
+} wsymtab_view;
 
 typedef struct {
     char **slots; /* 字符串所有权在这里；空槽为 NULL */
@@ -168,23 +182,23 @@ static bool symbol_is_undefined(const uint8_t *entry)
     return (type & N_TYPE) == N_UNDF && (type & N_EXT) != 0;
 }
 
-int macho_read_undefined(const wmacho *m, wundefined_list *out)
+static void symtab_view_close(wsymtab_view *view)
 {
-    uint8_t *symbols = NULL;
-    uint8_t *strings = NULL;
+    if (view == NULL) {
+        return;
+    }
+    free(view->symbols);
+    free(view->strings);
+    memset(view, 0, sizeof(*view));
+}
+
+static int symtab_view_open(const wmacho *m, wsymtab_view *view)
+{
     uint64_t symbols_size;
     uint64_t symbols_offset;
     uint64_t strings_offset;
-    uint32_t i;
-    wname_set set;
-    int result = WERR_INPUT;
 
-    if (out == NULL) {
-        return WERR_INPUT;
-    }
-    memset(out, 0, sizeof(*out));
-    memset(&set, 0, sizeof(set));
-
+    memset(view, 0, sizeof(*view));
     if (m == NULL || m->fd < 0 || !m->symtab.present) {
         wlog_error("phase=symbols detail=\"image has no LC_SYMTAB\"");
         return WERR_INPUT;
@@ -204,14 +218,37 @@ int macho_read_undefined(const wmacho *m, wundefined_list *out)
         return WERR_INPUT;
     }
 
-    symbols = util_read_alloc(m->fd, symbols_offset, symbols_size);
-    strings = util_read_alloc(m->fd, strings_offset, m->symtab.strsize);
-    if (symbols == NULL || strings == NULL) {
+    view->symbols = util_read_alloc(m->fd, symbols_offset, symbols_size);
+    view->strings = util_read_alloc(m->fd, strings_offset, m->symtab.strsize);
+    if (view->symbols == NULL || view->strings == NULL) {
         int saved = errno;
 
         wlog_error("phase=symbols errno=%d detail=\"%s\"",
                    saved, strerror(saved));
-        goto done;
+        symtab_view_close(view);
+        return WERR_INPUT;
+    }
+    view->nsyms = m->symtab.nsyms;
+    view->strsize = m->symtab.strsize;
+    return WERR_OK;
+}
+
+int macho_read_undefined(const wmacho *m, wundefined_list *out)
+{
+    wsymtab_view view;
+    uint32_t i;
+    wname_set set;
+    int result = WERR_INPUT;
+
+    if (out == NULL) {
+        return WERR_INPUT;
+    }
+    memset(out, 0, sizeof(*out));
+    memset(&set, 0, sizeof(set));
+    memset(&view, 0, sizeof(view));
+
+    if (symtab_view_open(m, &view) != WERR_OK) {
+        return WERR_INPUT;
     }
     if (!name_set_init(&set, 8192)) {
         int saved = errno;
@@ -221,8 +258,8 @@ int macho_read_undefined(const wmacho *m, wundefined_list *out)
         goto done;
     }
 
-    for (i = 0; i < m->symtab.nsyms; i++) {
-        const uint8_t *entry = symbols + (size_t)i * NLIST_64_SIZE;
+    for (i = 0; i < view.nsyms; i++) {
+        const uint8_t *entry = view.symbols + (size_t)i * NLIST_64_SIZE;
         uint32_t name_offset;
         const char *name;
         const char *nul;
@@ -233,15 +270,15 @@ int macho_read_undefined(const wmacho *m, wundefined_list *out)
             continue;
         }
         name_offset = util_u32le(entry);
-        if (name_offset >= m->symtab.strsize) {
+        if (name_offset >= view.strsize) {
             wlog_error("phase=symbols index=%" PRIu32
                        " name_offset=%" PRIu32
                        " detail=\"symbol name is outside the string table\"",
                        i, name_offset);
             goto done;
         }
-        name = (const char *)(strings + name_offset);
-        nul = memchr(name, '\0', m->symtab.strsize - name_offset);
+        name = (const char *)(view.strings + name_offset);
+        nul = memchr(name, '\0', view.strsize - name_offset);
         if (nul == NULL) {
             wlog_error("phase=symbols index=%" PRIu32
                        " detail=\"symbol name is not NUL terminated\"", i);
@@ -280,15 +317,162 @@ int macho_read_undefined(const wmacho *m, wundefined_list *out)
         goto done;
     }
     wlog_verbose("phase=symbols nsyms=%" PRIu32 " unique_undefined=%zu",
-                 m->symtab.nsyms, out->count);
+                 view.nsyms, out->count);
     result = WERR_OK;
 
 done:
     name_set_free(&set);
-    free(symbols);
-    free(strings);
+    symtab_view_close(&view);
     if (result != WERR_OK) {
         macho_undefined_free(out);
+    }
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* 外部定义符号查询（S04）                                             */
+/* ------------------------------------------------------------------ */
+
+static bool symbol_is_defined_external(const uint8_t *entry)
+{
+    uint8_t type = entry[NLIST_64_TYPE_OFFSET];
+
+    if ((type & N_STAB) != 0) {
+        return false;
+    }
+    return (type & N_TYPE) == N_SECT && (type & N_EXT) != 0;
+}
+
+static const char *segment_name_for_address(const wmacho *m, uint64_t address)
+{
+    size_t i;
+
+    for (i = 0; i < m->nsegments; i++) {
+        const wsegment *seg = &m->segments[i];
+        uint64_t end;
+
+        if (strcmp(seg->name, WMACHO_PAGEZERO_NAME) == 0 || seg->vmsize == 0) {
+            continue;
+        }
+        if (!util_u64_add(seg->vmaddr, seg->vmsize, &end)) {
+            continue;
+        }
+        if (address >= seg->vmaddr && address < end) {
+            return seg->name;
+        }
+    }
+    return NULL;
+}
+
+int macho_find_export(const wmacho *m, const char *name, wmacho_symbol *out)
+{
+    wsymtab_view view;
+    char alternate[WMACHO_SYMBOL_NAME_CAP];
+    const char *candidates[2];
+    size_t candidate_count = 1;
+    size_t name_length;
+    uint32_t i;
+    int result = WERR_INPUT;
+
+    if (m == NULL || name == NULL || out == NULL || name[0] == '\0') {
+        wlog_error("phase=call detail=\"empty symbol name\"");
+        return WERR_INPUT;
+    }
+    memset(out, 0, sizeof(*out));
+
+    /*
+     * CLI 允许带或不带前导下划线：先按原样找，再按另一种写法找。
+     * Mach-O 里导出的 C 符号统一带一个前导 '_'。
+     */
+    candidates[0] = name;
+    name_length = strlen(name);
+    if (name[0] == '_' && name_length > 1
+        && name_length - 1 < sizeof(alternate)) {
+        memcpy(alternate, name + 1, name_length);
+        candidates[candidate_count++] = alternate;
+    } else if (name[0] != '_' && name_length + 1 < sizeof(alternate)) {
+        alternate[0] = '_';
+        memcpy(alternate + 1, name, name_length + 1);
+        candidates[candidate_count++] = alternate;
+    }
+
+    if (symtab_view_open(m, &view) != WERR_OK) {
+        return WERR_INPUT;
+    }
+
+    for (i = 0; i < view.nsyms; i++) {
+        const uint8_t *entry = view.symbols + (size_t)i * NLIST_64_SIZE;
+        uint32_t name_offset;
+        const char *symbol_name;
+        const char *nul;
+        size_t length;
+        size_t c;
+        uint64_t value;
+        const char *segment;
+
+        if (!symbol_is_defined_external(entry)) {
+            continue;
+        }
+        name_offset = util_u32le(entry);
+        if (name_offset >= view.strsize) {
+            wlog_error("phase=symbols index=%" PRIu32
+                       " name_offset=%" PRIu32
+                       " detail=\"symbol name is outside the string table\"",
+                       i, name_offset);
+            goto done;
+        }
+        symbol_name = (const char *)(view.strings + name_offset);
+        nul = memchr(symbol_name, '\0', view.strsize - name_offset);
+        if (nul == NULL) {
+            wlog_error("phase=symbols index=%" PRIu32
+                       " detail=\"symbol name is not NUL terminated\"", i);
+            goto done;
+        }
+        length = (size_t)(nul - symbol_name);
+        for (c = 0; c < candidate_count; c++) {
+            if (strlen(candidates[c]) == length
+                && memcmp(candidates[c], symbol_name, length) == 0) {
+                break;
+            }
+        }
+        if (c == candidate_count) {
+            continue;
+        }
+
+        value = util_u64le(entry + NLIST_64_VALUE_OFFSET);
+        segment = segment_name_for_address(m, value);
+        if (segment == NULL || strcmp(segment, "__TEXT") != 0) {
+            wlog_error("phase=symbols symbol=\"%s\" value=0x%" PRIx64
+                       " segment=\"%s\""
+                       " detail=\"符号地址不在 __TEXT 段内\"",
+                       symbol_name, value,
+                       segment != NULL ? segment : "none");
+            goto done;
+        }
+        if (length >= sizeof(out->name)) {
+            wlog_error("phase=symbols symbol=\"%s\""
+                       " detail=\"符号名过长\"", symbol_name);
+            goto done;
+        }
+        memcpy(out->name, symbol_name, length + 1);
+        out->value = value;
+        out->type = entry[NLIST_64_TYPE_OFFSET];
+        out->section = entry[NLIST_64_SECT_OFFSET];
+        out->segment = segment;
+        wlog_verbose("phase=symbols symbol=\"%s\" value=0x%" PRIx64
+                     " segment=%s section=%u",
+                     out->name, out->value, out->segment, out->section);
+        result = WERR_OK;
+        goto done;
+    }
+
+    wlog_error("phase=symbols symbol=\"%s\""
+               " detail=\"不是 __TEXT 段里的外部定义符号\"", name);
+
+done:
+    symtab_view_close(&view);
+    if (result != WERR_OK) {
+        memset(out, 0, sizeof(*out));
     }
     return result;
 }
