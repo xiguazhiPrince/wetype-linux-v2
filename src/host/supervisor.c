@@ -3,6 +3,7 @@
 #include "host/sandbox.h"
 
 #include "common/log.h"
+#include "common/timing.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -295,6 +296,7 @@ static enum wait_kind wait_for_ready(pid_t child, int status_fd, int pid_fd,
                                      size_t version_cap, int *child_status)
 {
     long long deadline = monotonic_ms() + timeout_ms;
+    int64_t discover_us = 0;
     char buffer[2048];
     size_t used = 0;
     bool pid_sent = false;
@@ -326,7 +328,10 @@ static enum wait_kind wait_for_ready(pid_t child, int status_fd, int pid_fd,
             break;
         }
         if (!pid_sent && pid_fd >= 0) {
+            int64_t discover_start = wtiming_now_us();
             pid_t host_pid = discover_worker_pid(child);
+
+            discover_us += wtiming_now_us() - discover_start;
 
             if (host_pid > 0) {
                 char line[32];
@@ -420,6 +425,11 @@ done:
     }
     if (status_fd >= 0) {
         close(status_fd);
+    }
+    if (wtiming_enabled() && discover_us > 0) {
+        fprintf(stderr, "TIMING scope=supervisor step=wait_discover_pid"
+                        " us=%lld\n", (long long)discover_us);
+        fflush(stderr);
     }
     return result;
 }
@@ -577,8 +587,12 @@ int whost_supervise(const char *app, const char *socket_path, bool sandbox,
     struct sigaction action;
     int rc = WERR_OK;
     int clean = 0;
+    int64_t t_all;
+    int64_t t_step;
 
     (void)json;
+    t_all = wtiming_now_us();
+    t_step = t_all;
     memset(host_netns, 0, sizeof(host_netns));
     memset(&window, 0, sizeof(window));
     if (app == NULL || app[0] == '\0') {
@@ -603,6 +617,8 @@ int whost_supervise(const char *app, const char *socket_path, bool sandbox,
         memset(&probe, 0, sizeof(probe));
         wsandbox_probe(self_exe, app, verbose, &probe);
         use_sandbox = probe.available;
+        wtiming_log("supervisor", "sandbox_probe", t_step);
+        t_step = wtiming_now_us();
         if (!use_sandbox) {
             wlog_warn("phase=sandbox state=unavailable fallback=no-sandbox"
                       " detail=\"%s\"", probe.reason);
@@ -657,6 +673,8 @@ int whost_supervise(const char *app, const char *socket_path, bool sandbox,
         unlink(path);
         return WERR_INPUT;
     }
+    wtiming_log("supervisor", "socket_setup", t_step);
+    t_step = wtiming_now_us();
 
     memset(&action, 0, sizeof(action));
     action.sa_handler = supervisor_signal;
@@ -676,6 +694,8 @@ int whost_supervise(const char *app, const char *socket_path, bool sandbox,
         child = spawn_worker(self_exe, app, listen_fd, restarts,
                              use_sandbox ? host_netns : NULL, use_sandbox,
                              verbose, &status_fd, &pid_fd);
+        wtiming_log("supervisor", "spawn", t_step);
+        t_step = wtiming_now_us();
         if (child < 0) {
             wlog_error("phase=supervisor step=spawn errno=%d", errno);
             crash_window_add(&window, monotonic_ms());
@@ -699,6 +719,8 @@ int whost_supervise(const char *app, const char *socket_path, bool sandbox,
         waited = wait_for_ready(child, status_fd, pid_fd,
                                 WHOST_READY_TIMEOUT_MS, version,
                                 sizeof(version), &child_status);
+        wtiming_log("supervisor", "wait_ready", t_step);
+        t_step = wtiming_now_us();
         if (waited == WAIT_STOPPED) {
             terminate_child(child);
             break;
@@ -706,6 +728,8 @@ int whost_supervise(const char *app, const char *socket_path, bool sandbox,
         if (waited == WAIT_READY) {
             if (!announced) {
                 announce_ready(path, version, use_sandbox);
+                wtiming_log("supervisor", "announce_ready", t_step);
+                wtiming_log("supervisor", "start_total", t_all);
                 wlog_info("phase=supervisor ready socket=%s engine=%s"
                           " sandbox=%s", path, version,
                           use_sandbox ? "true" : "false");

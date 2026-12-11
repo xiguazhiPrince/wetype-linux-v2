@@ -26,6 +26,7 @@ typedef struct {
     wdefined_index weak_index;
     bool weak_index_ready;
     bool weak_index_failed;
+    bool keep_records;
 } bind_ctx;
 
 static bool is_pagezero(const wsegment *seg)
@@ -252,10 +253,12 @@ static int bind_visit(void *opaque, int stream, uint32_t seg_index,
            + (size_t)(address - ctx->image_base),
            &target, sizeof(target));
 
-    rc = append_record(stats, address, symbol, dylib_ordinal,
-                       stream == WMACHO_BIND_WEAK ? 1
-                       : (stream == WMACHO_BIND_LAZY ? 2 : 0),
-                       target_kind, target);
+    rc = ctx->keep_records
+             ? append_record(stats, address, symbol, dylib_ordinal,
+                             stream == WMACHO_BIND_WEAK ? 1
+                             : (stream == WMACHO_BIND_LAZY ? 2 : 0),
+                             target_kind, target)
+             : 0;
     if (rc != 0) {
         wlog_error("phase=bind errno=%d detail=\"%s\"",
                    errno, strerror(errno));
@@ -266,7 +269,7 @@ static int bind_visit(void *opaque, int stream, uint32_t seg_index,
 
 int image_bind_all(const wimage *image, const wmacho *m,
                    wresolver *resolver, wtrap_table *traps,
-                   wbind_stats *out)
+                   bool keep_records, wbind_stats *out)
 {
     bind_ctx ctx;
     int stream;
@@ -287,6 +290,7 @@ int image_bind_all(const wimage *image, const wmacho *m,
     ctx.resolver = resolver;
     ctx.traps = traps;
     ctx.stats = out;
+    ctx.keep_records = keep_records;
     ctx.image_base = (uint64_t)(uintptr_t)image->reservation;
     if (!util_u64_add(ctx.image_base, image->reservation_size,
                       &ctx.image_end)) {

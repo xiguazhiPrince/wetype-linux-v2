@@ -12,6 +12,12 @@ typedef struct {
     uint64_t reservation_size;
     bool mapped;             /* 所有非 PAGEZERO 段已按 initprot 设置 */
     bool maps_verified;      /* /proc/self/maps 逐段校验通过 */
+    /*
+     * S13：第 i 位为 1 表示 segments[i] 的文件内容来自 MAP_PRIVATE
+     * 文件映射（而不是 pread 到匿名页）。只有文件映射的段才能安全地
+     * madvise(MADV_DONTNEED) 丢页——匿名页丢掉会读到 0。
+     */
+    uint64_t file_backed_mask;
 } wimage;
 
 void image_init(wimage *image);
@@ -27,6 +33,14 @@ int image_map(wimage *image, const wmacho *m);
  * 返回 WERR_OK / WERR_MAP。
  */
 int image_verify(wimage *image, const wmacho *m);
+
+/*
+ * S13：对名为 name 的段做 madvise(MADV_DONTNEED)，把文件映射的页从
+ * 进程 RSS 里丢掉；后续访问会重新从文件缺页读入，语义不变。
+ * 该段不是文件映射时不做任何事（返回 false）。
+ */
+bool image_advise_dontneed(const wimage *image, const wmacho *m,
+                           const char *name);
 
 /* 释放预留区。返回 true 表示没有待释放区间或 munmap 成功。 */
 bool image_unmap(wimage *image);
@@ -79,11 +93,15 @@ typedef struct {
 /*
  * 按 bind → weak_bind → lazy_bind 的顺序急切绑定全部槽位。
  * 每个槽位写入前校验目标段与范围；越界计入 write_outside_image。
+ *
+ * keep_records：是否保留每个槽位的明细（符号名 strdup）。只有
+ * `wetype bind --dump-binds` 需要；常驻宿主/type 路径关掉它，省约
+ * 2~3 MB 内存和 8~10 ms 启动时间（S13 实测）。
  * 返回 WERR_OK / WERR_BIND。
  */
 int image_bind_all(const wimage *image, const wmacho *m,
                    wresolver *resolver, wtrap_table *traps,
-                   wbind_stats *out);
+                   bool keep_records, wbind_stats *out);
 void image_bind_stats_free(wbind_stats *stats);
 
 #endif /* WETYPE_IMAGE_IMAGE_H */

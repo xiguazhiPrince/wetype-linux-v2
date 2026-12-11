@@ -1,4 +1,5 @@
 #include "common/log.h"
+#include "common/timing.h"
 #include "common/util.h"
 #include "engine/call.h"
 #include "engine/init.h"
@@ -745,11 +746,12 @@ static void prepared_free(prepared_image *prep)
  * bind 与 call 共用这条流水线，让“能调用的前提”只有一份实现。
  */
 static int prepared_open_app(prepared_image *prep, const char *app,
-                             const char *arch)
+                             const char *arch, bool keep_bind_records)
 {
     char binary[4096];
     size_t i;
     int rc;
+    int64_t t_step = wtiming_now_us();
 
     if (app == NULL || !util_path_resolve_app(app, binary, sizeof(binary))) {
         return WERR_INPUT;
@@ -758,6 +760,8 @@ static int prepared_open_app(prepared_image *prep, const char *app,
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "prep_macho_open", t_step);
+    t_step = wtiming_now_us();
     if (!prep->macho.dyld_info.present || !prep->macho.symtab.present) {
         wlog_error("phase=bind detail=\"映像缺少 LC_DYLD_INFO 或 LC_SYMTAB\"");
         return WERR_INPUT;
@@ -770,17 +774,23 @@ static int prepared_open_app(prepared_image *prep, const char *app,
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "prep_image_map", t_step);
+    t_step = wtiming_now_us();
 
     rc = macho_read_undefined(&prep->macho, &prep->undefined);
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "prep_undefined", t_step);
+    t_step = wtiming_now_us();
     rc = resolver_build(&prep->resolver,
                         (const char *const *)prep->undefined.names,
                         prep->undefined.count);
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "prep_resolver", t_step);
+    t_step = wtiming_now_us();
 
     rc = trap_init(&prep->traps, resolver_trapped_count(&prep->resolver));
     if (rc != WERR_OK) {
@@ -807,27 +817,39 @@ static int prepared_open_app(prepared_image *prep, const char *app,
         return rc;
     }
     trap_set_macho(&prep->traps, &prep->macho);
+    wtiming_log("worker", "prep_traps", t_step);
+    t_step = wtiming_now_us();
 
     rc = image_rebase(&prep->image, &prep->macho, &prep->rebase);
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "prep_rebase", t_step);
+    t_step = wtiming_now_us();
     rc = image_bind_all(&prep->image, &prep->macho, &prep->resolver,
-                        &prep->traps, &prep->bind);
+                        &prep->traps, keep_bind_records, &prep->bind);
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "prep_bind", t_step);
     if (prep->bind.write_outside_image != 0
         || prep->rebase.targets_outside_image != 0
         || prep->rebase.slots_outside_segment != 0) {
         return WERR_BIND;
     }
+    /*
+     * S13：绑定完成后 __LINKEDIT 不再被任何人读取（fixup/symtab 都经
+     * fd 读取），把文件映射页从 RSS 里丢掉，常驻内存少约 30 MB。
+     * 只有文件映射的段才丢，匿名映射会读到 0，函数内部已判断。
+     */
+    (void)image_advise_dontneed(&prep->image, &prep->macho, "__LINKEDIT");
     return WERR_OK;
 }
 
 static int prepared_open(prepared_image *prep, const options *opt)
 {
-    return prepared_open_app(prep, opt->app, opt->arch);
+    return prepared_open_app(prep, opt->app, opt->arch,
+                             opt->dump_binds != NULL);
 }
 
 /*
@@ -851,7 +873,7 @@ static int engine_probe_version(const char *app, char *out, size_t out_cap,
         err[0] = '\0';
     }
     prepared_init(&prep);
-    rc = prepared_open_app(&prep, app, WMACHO_DEFAULT_ARCH);
+    rc = prepared_open_app(&prep, app, WMACHO_DEFAULT_ARCH, false);
     if (rc == WERR_OK) {
         rc = macho_find_export(&prep.macho, "wxime_get_version", &symbol);
     }
@@ -1914,6 +1936,7 @@ static int run_host_worker(const options *opt)
     prepared_image prep;
     wsession_api api;
     whost_worker_options worker;
+    int64_t t_step = wtiming_now_us();
     int rc;
 
     if (opt->app == NULL) {
@@ -1930,10 +1953,13 @@ static int run_host_worker(const options *opt)
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "image_prepare", t_step);
+    t_step = wtiming_now_us();
     rc = wsession_api_resolve(&prep.macho, &api);
     if (rc != WERR_OK) {
         return rc;
     }
+    wtiming_log("worker", "api_resolve", t_step);
     memset(&worker, 0, sizeof(worker));
     worker.listen_fd = (int)opt->listen_fd;
     worker.status_fd =

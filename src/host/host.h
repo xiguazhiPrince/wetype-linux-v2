@@ -15,6 +15,8 @@
 /* 候选/上屏文本上限（常用语最长 4096 字节，再留 NUL） */
 #define WHOST_CANDIDATE_CAP (WSTORE_PHRASE_TEXT_MAX + 1)
 #define WHOST_MAX_SESSIONS 32
+/* S13：关掉的会话保留下来复用，避免反复 create/destroy 泄漏引擎资源。 */
+#define WHOST_SESSION_POOL_MAX 4
 
 typedef struct whost_engine whost_engine;
 
@@ -29,6 +31,8 @@ typedef struct {
 
 typedef struct {
     uint64_t handle;
+    uint64_t wire_id;          /* 对客户端暴露的 id，与引擎 handle 解耦 */
+    uint64_t config_hash;      /* 建会话时用的 config 指纹，复用前比对 */
     char preedit[WHOST_TEXT_CAP];
     size_t preedit_len;
     whost_candidate candidates[WHOST_MAX_CANDIDATES];
@@ -52,6 +56,17 @@ struct whost_engine {
     uint64_t next_session_id;
     whost_session *active;
     whost_config config;    /* S11：输入选项，默认值在 engine_init 里设置 */
+    /*
+     * S13：空闲会话池。引擎的 destroy_session 在我们的补丁下并不归还
+     * 全部资源（实测每次 create+destroy 常驻 RSS +550~610 KB），而
+     * IBus/fcitx5 每次焦点切换都会关掉再开一个会话。这里把关闭的会话
+     * 复位后留在池里，下次 open 直接复用；配置变了就不复用、照旧销毁。
+     */
+    struct {
+        uint64_t handle;
+        uint64_t config_hash;
+    } pool[WHOST_SESSION_POOL_MAX];
+    size_t pool_count;
 };
 
 /* host-worker（引擎子进程）启动参数。 */
@@ -72,6 +87,14 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
 void whost_engine_free(whost_engine *engine);
 const char *whost_engine_version(const whost_engine *engine);
 size_t whost_engine_session_count(const whost_engine *engine);
+
+/*
+ * S13：启动就绪探测。引擎没有公开“用户词库加载完成”的查询接口，
+ * 这里用一次完整的探测会话（create → 按键 → 候选回调 → close）证明
+ * 真实请求路径已经可用。失败按 1 ms 退避重试，超过 timeout_ms 返回
+ * 错误（监督进程按启动失败处理）。
+ */
+int whost_engine_wait_ready(whost_engine *engine, int timeout_ms);
 
 whost_session *whost_session_find(whost_engine *engine, uint64_t id);
 

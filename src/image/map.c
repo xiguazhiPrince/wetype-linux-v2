@@ -188,6 +188,8 @@ int image_map(wimage *image, const wmacho *m)
         image_prot_string(seg->initprot, prot_string);
 
         if (seg->filesize > 0) {
+            bool file_mapped = false;
+
             if (seg->filesize > (uint64_t)SIZE_MAX
                 || !util_u64_round_up(seg->filesize, (uint64_t)page,
                                       &write_size)
@@ -198,30 +200,87 @@ int image_map(wimage *image, const wmacho *m)
                            seg->name, seg->filesize);
                 goto map_fail;
             }
-            if (mprotect(dest, (size_t)write_size,
-                         PROT_READ | PROT_WRITE) != 0) {
-                saved = errno;
-                wlog_error("phase=map segment=%s syscall=mprotect"
-                           " addr=0x%" PRIx64 " len=%" PRIu64
-                           " prot=rw- errno=%d detail=\"%s\"",
-                           seg->name, seg->vmaddr, write_size,
-                           saved, strerror(saved));
-                goto map_fail;
-            }
             if (!util_u64_add(m->slice_offset, seg->fileoff, &file_offset)) {
                 wlog_error("phase=map segment=%s detail=\"file offset overflow\"",
                            seg->name);
                 goto map_fail;
             }
-            if (util_pread_full(m->fd, dest, (size_t)seg->filesize,
-                                file_offset) != 0) {
-                saved = errno;
-                wlog_error("phase=map segment=%s syscall=pread"
-                           " file_offset=%" PRIu64 " filesize=%" PRIu64
-                           " errno=%d detail=\"%s\"",
-                           seg->name, file_offset, seg->filesize,
-                           saved, strerror(saved));
-                goto map_fail;
+            /*
+             * S13：只读段（__TEXT/__LINKEDIT，约 68 MB）能对齐就直接
+             * 映射文件，不再 pread 到匿名页——原来每次启动都要拷贝这
+             * 70 MB，实测占启动时间四分之一。文件映射把拷贝换成按需
+             * 缺页；__LINKEDIT 只在解析 fixup 时经 fd 读取，内存里的
+             * 映射根本不会被访问，连页都不会进 RSS。
+             *
+             * 可写段（__DATA_CONST/__DATA）仍走 pread：它们接下来要被
+             * rebase/bind 写，文件映射会为每页付一次 COW 缺页和 4 KiB
+             * 拷贝，而它们总共才几 MB。
+             *
+             * 对齐条件不满足或 mmap 失败时自动退回 pread，行为不变。
+             */
+            if ((seg->initprot & 2u) == 0
+                && file_offset % (uint64_t)page == 0
+                && (seg->vmaddr - base) % (uint64_t)page == 0
+                && file_offset <= m->file_size
+                && write_size <= m->file_size - file_offset) {
+                void *mapped = mmap(dest, (size_t)write_size,
+                                    prot_from_initprot(seg->initprot),
+                                    MAP_PRIVATE | MAP_FIXED, m->fd,
+                                    (off_t)file_offset);
+
+                if (mapped == dest) {
+                    file_mapped = true;
+                    image->file_backed_mask |= (uint64_t)1 << i;
+                    /*
+                     * filesize 不是整页时，映射尾部会带出文件里的填充
+                     * 字节，而 Mach-O 语义要求这段是 0（__LINKEDIT 末尾
+                     * 就是这样）。先临时可写、清零，再由下面的统一
+                     * mprotect 恢复最终权限。
+                     */
+                    if (seg->filesize % (uint64_t)page != 0) {
+                        uint64_t page_start =
+                            (seg->filesize / (uint64_t)page)
+                            * (uint64_t)page;
+
+                        if (mprotect(dest + page_start, page,
+                                     PROT_READ | PROT_WRITE) != 0) {
+                            saved = errno;
+                            wlog_error("phase=map segment=%s"
+                                       " syscall=mprotect addr=0x%" PRIx64
+                                       " errno=%d detail=\"%s\"", seg->name,
+                                       seg->vmaddr + page_start, saved,
+                                       strerror(saved));
+                            goto map_fail;
+                        }
+                        memset(dest + seg->filesize, 0,
+                               (size_t)(write_size - seg->filesize));
+                    }
+                } else if (mapped != MAP_FAILED) {
+                    /* MAP_FIXED 不应返回别的地址；真出现就放弃这块。 */
+                    munmap(mapped, (size_t)write_size);
+                }
+            }
+            if (!file_mapped) {
+                if (mprotect(dest, (size_t)write_size,
+                             PROT_READ | PROT_WRITE) != 0) {
+                    saved = errno;
+                    wlog_error("phase=map segment=%s syscall=mprotect"
+                               " addr=0x%" PRIx64 " len=%" PRIu64
+                               " prot=rw- errno=%d detail=\"%s\"",
+                               seg->name, seg->vmaddr, write_size,
+                               saved, strerror(saved));
+                    goto map_fail;
+                }
+                if (util_pread_full(m->fd, dest, (size_t)seg->filesize,
+                                    file_offset) != 0) {
+                    saved = errno;
+                    wlog_error("phase=map segment=%s syscall=pread"
+                               " file_offset=%" PRIu64 " filesize=%" PRIu64
+                               " errno=%d detail=\"%s\"",
+                               seg->name, file_offset, seg->filesize,
+                               saved, strerror(saved));
+                    goto map_fail;
+                }
             }
             if (seg->vmaddr == base && seg->fileoff == 0
                 && seg->filesize >= 4) {
@@ -298,6 +357,46 @@ bool image_unmap(wimage *image)
     image->reservation = NULL;
     image->reservation_size = 0;
     return ok;
+}
+
+bool image_advise_dontneed(const wimage *image, const wmacho *m,
+                           const char *name)
+{
+    size_t i;
+    size_t page;
+
+    if (image == NULL || m == NULL || name == NULL
+        || image->reservation == NULL) {
+        return false;
+    }
+    page = util_page_size();
+    for (i = 0; i < m->nsegments; i++) {
+        const wsegment *seg = &m->segments[i];
+        uint64_t offset;
+        uint64_t length;
+        uint8_t *dest;
+
+        if (strcmp(seg->name, name) != 0) {
+            continue;
+        }
+        if (i >= 64
+            || (image->file_backed_mask & ((uint64_t)1 << i)) == 0) {
+            return false;
+        }
+        if (seg->vmaddr < m->base
+            || !util_u64_round_up(seg->vmsize, (uint64_t)page, &length)) {
+            return false;
+        }
+        offset = seg->vmaddr - m->base;
+        if (offset > image->reservation_size
+            || length > image->reservation_size - offset
+            || length > (uint64_t)SIZE_MAX) {
+            return false;
+        }
+        dest = (uint8_t *)image->reservation + (size_t)offset;
+        return madvise(dest, (size_t)length, MADV_DONTNEED) == 0;
+    }
+    return false;
 }
 
 static int append_map(wmap_entry **entries, size_t *count, size_t *capacity,

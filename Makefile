@@ -19,6 +19,7 @@ WETYPE_CPPFLAGS ?= -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Isrc
 
 WETYPE_SRCS := \
 	src/common/log.c \
+	src/common/timing.c \
 	src/common/util.c \
 	src/common/md5.c \
 	src/install/common.c \

@@ -2,6 +2,7 @@
 #include "host/protocol.h"
 
 #include "common/log.h"
+#include "common/timing.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,6 +34,218 @@ typedef struct {
 } whost_client;
 
 static volatile sig_atomic_t g_stop;
+
+/* ------------------------------------------------------------------ */
+/* S13：空闲时归还词典/模型的文件页                                    */
+/*                                                                     */
+/* 引擎把 imeData.bundle 下的词典与 NNLM 模型按段 mmap 成只读共享映射  */
+/*（/proc/self/maps 里是 r--s）。这些页是干净的、可回收的：空闲时对   */
+/* 映射做 MADV_DONTNEED 会把它们从 RSS 里拿掉，下一次访问再从 page     */
+/* cache 缺页读回，数据不会丢（MAP_SHARED 只读，也不存在丢写问题）。    */
+/* 常驻 RSS 因此从 ~156 MB 降到 ~71 MB；打字过程中（有活动）不做。     */
+/* ------------------------------------------------------------------ */
+#define WHOST_IDLE_TRIM_DEFAULT_MS 300
+
+static int64_t g_last_activity_us;
+static bool g_models_resident;
+
+static int whost_idle_trim_ms(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *value = getenv("WETYPE_IDLE_TRIM_MS");
+
+        cached = WHOST_IDLE_TRIM_DEFAULT_MS;
+        if (value != NULL) {
+            long parsed = strtol(value, NULL, 10);
+
+            cached = parsed > 0 ? (int)parsed : 0;
+        }
+    }
+    return cached;
+}
+
+static long long whost_rss_kb(void)
+{
+    FILE *fp = fopen("/proc/self/status", "r");
+    char line[256];
+    long long value = -1;
+
+    if (fp == NULL) {
+        return -1;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            value = strtoll(line + 6, NULL, 10);
+            break;
+        }
+    }
+    fclose(fp);
+    return value;
+}
+
+/*
+ * 只回收 imeData.bundle 下 .bin 的只读共享映射；可写映射（用户词库的
+ * tmp_mmap）一律不碰，避免丢掉未落盘的修改。
+ */
+static size_t whost_trim_dict_pages(void)
+{
+    FILE *fp;
+    char *line = NULL;
+    size_t capacity = 0;
+    size_t trimmed = 0;
+    long long before;
+    long long after;
+
+    fp = fopen("/proc/self/maps", "r");
+    if (fp == NULL) {
+        return 0;
+    }
+    before = whost_rss_kb();
+    while (getline(&line, &capacity, fp) >= 0) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        char perms[8] = {0};
+        char *path = strchr(line, '/');
+        size_t length;
+
+        if (sscanf(line, "%llx-%llx %7s", &start, &end, perms) != 3) {
+            continue;
+        }
+        if (path == NULL || strncmp(perms, "r--", 3) != 0
+            || (perms[3] != 's' && perms[3] != 'p')) {
+            continue;
+        }
+        path[strcspn(path, "\n")] = '\0';
+        length = strlen(path);
+        if (strstr(path, "/imeData.bundle/") == NULL || length < 4
+            || strcmp(path + length - 4, ".bin") != 0) {
+            continue;
+        }
+        if (end > start
+            && madvise((void *)(uintptr_t)start, (size_t)(end - start),
+                       MADV_DONTNEED) == 0) {
+            trimmed++;
+        }
+    }
+    free(line);
+    fclose(fp);
+    after = whost_rss_kb();
+    if (wtiming_enabled() && trimmed > 0) {
+        fprintf(stderr, "TIMING scope=worker step=idle_trim regions=%zu"
+                        " rss_before_kb=%lld rss_after_kb=%lld\n",
+                trimmed, before, after);
+        fflush(stderr);
+    }
+    wlog_verbose("phase=worker step=idle_trim regions=%zu rss_kb=%lld",
+                 trimmed, after);
+    return trimmed;
+}
+
+/*
+ * 满足“所有会话已关闭”或“空闲超过阈值”时回收词典/模型页。
+ * poll 超时（没有任何请求）也要走到这里，否则空闲时永远不回收。
+ */
+static void whost_maybe_trim(const whost_engine *engine)
+{
+    int trim_ms;
+    int64_t idle_us;
+
+    if (!g_models_resident) {
+        return;
+    }
+    trim_ms = whost_idle_trim_ms();
+    idle_us = wtiming_now_us() - g_last_activity_us;
+    if (!(trim_ms > 0 && idle_us >= (int64_t)trim_ms * 1000)
+        && whost_engine_session_count(engine) != 0) {
+        return;
+    }
+    if (whost_trim_dict_pages() == 0) {
+        wlog_warn("phase=worker step=idle_trim"
+                  " detail=\"没有找到 imeData.bundle 只读映射\"");
+    }
+    g_models_resident = false;
+}
+
+/*
+ * S13 请求耗时采样（WETYPE_TIMING=1 时才记录）。每类请求分别累计
+ * “解析 / 引擎调用 / 序列化”三段，进程退出时打印分位数，用来判断
+ * 优化该落在哪一段，而不是靠猜。
+ */
+#define WHOST_TIMING_SAMPLES 4096
+
+typedef struct {
+    size_t count;
+    int64_t engine_us[WHOST_TIMING_SAMPLES];
+    int64_t serialize_us[WHOST_TIMING_SAMPLES];
+} whost_timing_samples;
+
+static whost_timing_samples g_timing_key;
+static whost_timing_samples g_timing_select;
+
+static void timing_record(whost_timing_samples *samples, int64_t engine_us,
+                          int64_t serialize_us)
+{
+    if (!wtiming_enabled() || samples->count >= WHOST_TIMING_SAMPLES) {
+        return;
+    }
+    samples->engine_us[samples->count] = engine_us;
+    samples->serialize_us[samples->count] = serialize_us;
+    samples->count++;
+}
+
+static int compare_i64(const void *left, const void *right)
+{
+    int64_t a = *(const int64_t *)left;
+    int64_t b = *(const int64_t *)right;
+
+    return (a > b) - (a < b);
+}
+
+static void timing_report_op(const char *op, whost_timing_samples *samples)
+{
+    static int64_t sorted[WHOST_TIMING_SAMPLES];
+    size_t i;
+    int64_t engine_total = 0;
+    int64_t serialize_total = 0;
+    size_t p50;
+    size_t p99;
+
+    if (!wtiming_enabled() || samples->count == 0) {
+        return;
+    }
+    for (i = 0; i < samples->count; i++) {
+        engine_total += samples->engine_us[i];
+        serialize_total += samples->serialize_us[i];
+    }
+    p50 = samples->count / 2;
+    p99 = samples->count > 1 ? (size_t)((double)samples->count * 0.99) - 1
+                             : 0;
+    memcpy(sorted, samples->engine_us, samples->count * sizeof(sorted[0]));
+    qsort(sorted, samples->count, sizeof(sorted[0]), compare_i64);
+    fprintf(stderr, "TIMING scope=worker step=op_%s phase=engine n=%zu"
+                    " avg_us=%lld p50_us=%lld p99_us=%lld max_us=%lld\n",
+            op, samples->count,
+            (long long)(engine_total / (int64_t)samples->count),
+            (long long)sorted[p50], (long long)sorted[p99],
+            (long long)sorted[samples->count - 1]);
+    memcpy(sorted, samples->serialize_us, samples->count * sizeof(sorted[0]));
+    qsort(sorted, samples->count, sizeof(sorted[0]), compare_i64);
+    fprintf(stderr, "TIMING scope=worker step=op_%s phase=serialize n=%zu"
+                    " avg_us=%lld p50_us=%lld p99_us=%lld max_us=%lld\n",
+            op, samples->count,
+            (long long)(serialize_total / (int64_t)samples->count),
+            (long long)sorted[p50], (long long)sorted[p99],
+            (long long)sorted[samples->count - 1]);
+    fflush(stderr);
+}
+
+static void timing_report(void)
+{
+    timing_report_op("key", &g_timing_key);
+    timing_report_op("select", &g_timing_select);
+}
 
 static void host_signal_handler(int sig)
 {
@@ -215,6 +429,7 @@ static void dispatch(whost_engine *engine, whost_client *client,
     whost_request request;
     FILE *out;
 
+    g_last_activity_us = wtiming_now_us();
     *out_data = NULL;
     *out_length = 0;
     out = open_memstream(out_data, out_length);
@@ -255,6 +470,8 @@ static void dispatch(whost_engine *engine, whost_client *client,
     if (strcmp(request.op, "key") == 0) {
         whost_session *session;
         size_t i;
+        int64_t call_start;
+        int64_t call_end;
 
         if (!request.has_session
             || (session = whost_session_by_id(engine,
@@ -270,11 +487,13 @@ static void dispatch(whost_engine *engine, whost_client *client,
             fclose(out);
             return;
         }
+        call_start = wtiming_now_us();
         if (whost_key(engine, request.session, request.key[0]) != WERR_OK) {
             write_error(out, "key", "key failed");
             fclose(out);
             return;
         }
+        call_end = wtiming_now_us();
         fprintf(out, "{\"ok\":true,\"op\":\"key\",\"session\":%llu,"
                      "\"preedit\":",
                 (unsigned long long)request.session);
@@ -292,12 +511,17 @@ static void dispatch(whost_engine *engine, whost_client *client,
             fputc('}', out);
         }
         fputs("]}\n", out);
+        timing_record(&g_timing_key, call_end - call_start,
+                      wtiming_now_us() - call_end);
+        g_models_resident = true;
         fclose(out);
         return;
     }
     if (strcmp(request.op, "select") == 0) {
         whost_session *session;
         int rc;
+        int64_t call_start;
+        int64_t call_end;
 
         if (!request.has_session
             || (session = whost_session_by_id(engine,
@@ -311,6 +535,7 @@ static void dispatch(whost_engine *engine, whost_client *client,
             fclose(out);
             return;
         }
+        call_start = wtiming_now_us();
         rc = whost_select(engine, request.session,
                           (int)(request.has_index ? request.index : 0),
                           request.has_text ? request.text : NULL);
@@ -319,11 +544,15 @@ static void dispatch(whost_engine *engine, whost_client *client,
             fclose(out);
             return;
         }
+        call_end = wtiming_now_us();
         fprintf(out, "{\"ok\":true,\"op\":\"select\",\"session\":%llu,"
                      "\"committed\":",
                 (unsigned long long)request.session);
         whost_json_write_string(out, session->committed_text);
         fputs("}\n", out);
+        timing_record(&g_timing_select, call_end - call_start,
+                      wtiming_now_us() - call_end);
+        g_models_resident = true;
         fclose(out);
         return;
     }
@@ -621,10 +850,14 @@ int whost_worker_run(const char *app, const wmacho *macho,
     int rc = WERR_OK;
     struct sigaction action;
     ssize_t netns_bytes;
+    int64_t t_all;
+    int64_t t_step;
 
     if (options == NULL || options->listen_fd < 0) {
         return WERR_INPUT;
     }
+    t_all = wtiming_now_us();
+    t_step = t_all;
     listen_fd = options->listen_fd;
     (void)options->json;
     g_stop = 0;
@@ -666,22 +899,35 @@ int whost_worker_run(const char *app, const wmacho *macho,
     if (options->pid_fd >= 0) {
         close(options->pid_fd);
     }
+    wtiming_log("worker", "pid_fd", t_step);
+    t_step = wtiming_now_us();
     engine = whost_engine_init(app, macho, api, options->verbose);
     if (engine == NULL) {
         return WERR_CALL;
     }
+    wtiming_log("worker", "setup_total", t_all);
     /*
-     * 引擎的用户词库/模型是异步加载的；官方 App 会等 "User hot word
-     * loaded"。宿主拿不到 loguru 的文本（appender 已被替换），这里做
-     * 一个短的固定宽限，避免在加载完成前就开始接请求。
+     * S13：不再固定盲等。以“引擎能完整走通一次按键请求”为就绪判据
+     * （探针会话 create → process_input → 候选回调 → close），
+     * 详见 engine.c:whost_engine_wait_ready。失败按启动失败处理，
+     * 由监督进程重启，不会带着半初始化的引擎对外服务。
      */
-    usleep(200 * 1000);
+    rc = whost_engine_wait_ready(engine, 2000);
+    if (rc != WERR_OK) {
+        wlog_error("phase=worker step=ready rc=%d", rc);
+        whost_engine_free(engine);
+        return rc;
+    }
     g_health.valid = true;
+    wtiming_log("worker", "ready_wait", t_step);
+    t_step = wtiming_now_us();
     if (options->status_fd >= 0) {
         dprintf(options->status_fd, "ready %s\n",
                 whost_engine_version(engine));
         close(options->status_fd);
     }
+    wtiming_log("worker", "status_ready", t_step);
+    t_step = wtiming_now_us();
 
     /*
      * 16 个连接 × 512 KiB 请求缓冲，放在堆上而不是主线程栈上。
@@ -700,15 +946,19 @@ int whost_worker_run(const char *app, const wmacho *macho,
             clients[i].fd = -1;
         }
     }
+    wtiming_log("worker", "clients", t_step);
+    t_step = wtiming_now_us();
 
     wlog_info("phase=worker ready listen_fd=%d pid=%ld restarts=%ld"
               " sandbox=%s netns=%s", listen_fd, (long)g_health.pid,
               g_health.restarts, g_health.sandbox ? "true" : "false",
               g_health.netns);
+    wtiming_log("worker", "start_total", t_all);
 
     while (!g_stop) {
         nfds_t count = 0;
         int poll_rc;
+        int poll_timeout = 200;
         size_t i;
 
         fds[count].fd = listen_fd;
@@ -721,7 +971,26 @@ int whost_worker_run(const char *app, const wmacho *macho,
             fds[count].revents = 0;
             count++;
         }
-        poll_rc = poll(fds, count, 200);
+        /*
+         * 空闲回收的截止时间要算进 poll 超时里，否则最后一条请求之后
+         * 要等下一次 200 ms 轮询才会去 MADV_DONTNEED。
+         */
+        if (g_models_resident) {
+            int trim_ms = whost_idle_trim_ms();
+
+            if (trim_ms > 0) {
+                int64_t idle_ms =
+                    (wtiming_now_us() - g_last_activity_us) / 1000;
+                long remaining = trim_ms - (long)idle_ms;
+
+                if (remaining <= 0) {
+                    poll_timeout = 0;
+                } else if (remaining < poll_timeout) {
+                    poll_timeout = (int)remaining;
+                }
+            }
+        }
+        poll_rc = poll(fds, count, poll_timeout);
         if (poll_rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -730,6 +999,7 @@ int whost_worker_run(const char *app, const wmacho *macho,
             break;
         }
         if (poll_rc == 0) {
+            whost_maybe_trim(engine);
             continue;
         }
         if (fds[0].revents & POLLIN) {
@@ -790,6 +1060,11 @@ int whost_worker_run(const char *app, const wmacho *macho,
             }
             client_count = write_index;
         }
+        /*
+         * 会话全部关闭（焦点切走）或空闲超过阈值时，把词典/模型页还给
+         * 内核；数据仍在 page cache，下次按键缺页读回即可。
+         */
+        whost_maybe_trim(engine);
     }
 
     {
@@ -805,6 +1080,7 @@ int whost_worker_run(const char *app, const wmacho *macho,
     close(listen_fd);
     free(clients);
     whost_engine_free(engine);
+    timing_report();
     wlog_info("phase=worker stopped rc=%d", rc);
     return rc;
 }

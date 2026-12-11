@@ -1,6 +1,7 @@
 #include "host/host.h"
 
 #include "common/log.h"
+#include "common/timing.h"
 #include "engine/call.h"
 #include "engine/init.h"
 #include "engine/loop.h"
@@ -139,8 +140,12 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     char user_dict[4096];
     char version_addr = 0;
     uint64_t version_fn = 0;
+    int64_t t_all;
+    int64_t t_step;
     int rc;
 
+    t_all = wtiming_now_us();
+    t_step = t_all;
     (void)version_addr;
     if (app == NULL || macho == NULL || api == NULL) {
         return NULL;
@@ -161,6 +166,8 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
         free(engine);
         return NULL;
     }
+    wtiming_log("worker", "store_open", t_step);
+    t_step = wtiming_now_us();
 
     if (!wtype_default_engine_dir(engine_dir, sizeof(engine_dir))) {
         wlog_error("phase=host detail=\"无法确定引擎目录\"");
@@ -176,6 +183,8 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     if (rc != WERR_OK) {
         wlog_warn("phase=host step=user_id pre rc=%d", rc);
     }
+    wtiming_log("worker", "engine_dir", t_step);
+    t_step = wtiming_now_us();
     wengine_set_fatal_handler(host_fatal_handler);
     rc = wengine_install_session_hook(macho);
     if (rc != WERR_OK) {
@@ -188,6 +197,8 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     if (rc != WERR_OK) {
         wlog_warn("phase=host step=fatal_hook rc=%d", rc);
     }
+    wtiming_log("worker", "session_hook", t_step);
+    t_step = wtiming_now_us();
     rc = wengine_initialize(macho, engine_dir, &init);
     if (rc != WERR_OK) {
         wlog_error("phase=host step=initialize rc=%d", rc);
@@ -195,10 +206,14 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
         free(engine);
         return NULL;
     }
+    wtiming_log("worker", "engine_initialize", t_step);
+    t_step = wtiming_now_us();
     rc = wtype_install_global_user_id();
     if (rc != WERR_OK) {
         wlog_warn("phase=host step=user_id rc=%d", rc);
     }
+    wtiming_log("worker", "user_id", t_step);
+    t_step = wtiming_now_us();
     rc = wengine_apply_patches(macho);
     if (rc != WERR_OK) {
         wlog_error("phase=host step=patch rc=%d", rc);
@@ -206,6 +221,8 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
         free(engine);
         return NULL;
     }
+    wtiming_log("worker", "patches", t_step);
+    t_step = wtiming_now_us();
     rc = wtype_patch_log_appender();
     if (rc != WERR_OK) {
         wlog_error("phase=host step=log_appender rc=%d", rc);
@@ -213,8 +230,12 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
         free(engine);
         return NULL;
     }
+    wtiming_log("worker", "log_appender", t_step);
+    t_step = wtiming_now_us();
     /* 官方 App 的 run loop 从 initialize 起就在跑。 */
     wengine_start_io_loops();
+    wtiming_log("worker", "io_loops", t_step);
+    t_step = wtiming_now_us();
 
     if (!wtype_locate_dict_dir(app, NULL, dict_dir, sizeof(dict_dir))) {
         wlog_error("phase=host detail=\"找不到 imeData.bundle\"");
@@ -222,6 +243,8 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
         free(engine);
         return NULL;
     }
+    wtiming_log("worker", "dict_locate", t_step);
+    t_step = wtiming_now_us();
     rc = wtype_load_dicts(macho, api, dict_dir, user_dict, false);
     if (rc != WERR_OK) {
         wlog_error("phase=host step=dicts rc=%d", rc);
@@ -229,6 +252,8 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
         free(engine);
         return NULL;
     }
+    wtiming_log("worker", "dict_load", t_step);
+    t_step = wtiming_now_us();
 
     /* 全局同步状态与会话配置 +0xf8 保持一致。 */
     {
@@ -238,6 +263,8 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
         sync.unknown = 1;
         ((void (*)(wsession_group_sync))(uintptr_t)0x10090a470ULL)(sync);
     }
+    wtiming_log("worker", "group_sync", t_step);
+    t_step = wtiming_now_us();
 
     if (macho_find_export_trie(macho, "wxime_get_version", &version_fn)
         == WERR_OK) {
@@ -252,8 +279,10 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     if (engine->version[0] == '\0') {
         snprintf(engine->version, sizeof(engine->version), "unknown");
     }
+    wtiming_log("worker", "version", t_step);
     wlog_info("phase=host engine_dir=\"%s\" version=%s", engine_dir,
               engine->version);
+    wtiming_log("worker", "engine_init_total", t_all);
     return engine;
 }
 
@@ -262,6 +291,11 @@ void whost_engine_free(whost_engine *engine)
     if (engine == NULL) {
         return;
     }
+    /*
+     * 空闲池里的会话不销毁：进程马上就要退出，而 destroy_session 本身
+     * 会同步跑引擎并泄漏资源（见 host.h 的池注释），退出路径上没必要付
+     * 这个成本。
+     */
     wstore_close(&engine->store);
     free(engine);
 }
@@ -284,7 +318,7 @@ whost_session *whost_session_by_id(whost_engine *engine, uint64_t id)
         return NULL;
     }
     for (i = 0; i < WHOST_MAX_SESSIONS; i++) {
-        if (engine->sessions[i].handle == id) {
+        if (engine->sessions[i].wire_id == id) {
             return &engine->sessions[i];
         }
     }
@@ -308,10 +342,69 @@ void whost_engine_session_config(const whost_engine *engine,
     }
 }
 
+/*
+ * S13：会话配置指纹。wsession_config 是纯 POD（没有指针，构造时整体
+ * memset 0），逐字节哈希即可代表“这个会话是按什么配置建的”。配置变了
+ * （模糊音/页大小）就不能复用旧会话。
+ */
+static uint64_t session_config_hash(const wsession_config *config)
+{
+    const uint8_t *bytes = (const uint8_t *)config;
+    uint64_t hash = 1469598103934665603ULL;    /* FNV-1a 64 */
+    size_t i;
+
+    for (i = 0; i < sizeof(*config); i++) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static uint64_t session_pool_take(whost_engine *engine, uint64_t config_hash)
+{
+    size_t i;
+
+    for (i = 0; i < engine->pool_count; i++) {
+        if (engine->pool[i].config_hash != config_hash) {
+            continue;
+        }
+        {
+            uint64_t handle = engine->pool[i].handle;
+
+            memmove(&engine->pool[i], &engine->pool[i + 1],
+                    (engine->pool_count - i - 1) * sizeof(engine->pool[0]));
+            engine->pool_count--;
+            return handle;
+        }
+    }
+    return 0;
+}
+
+static void session_pool_put(whost_engine *engine, uint64_t handle,
+                             uint64_t config_hash)
+{
+    if (engine->pool_count < WHOST_SESSION_POOL_MAX) {
+        engine->pool[engine->pool_count].handle = handle;
+        engine->pool[engine->pool_count].config_hash = config_hash;
+        engine->pool_count++;
+        return;
+    }
+    /*
+     * 池满（配置变化频繁时才会发生）：淘汰最久的一项，销毁它再收新的。
+     * 池容量是有界的，避免把 32 个会话都攒在内存里。
+     */
+    wsession_destroy(engine->macho, engine->api, engine->pool[0].handle);
+    memmove(&engine->pool[0], &engine->pool[1],
+            (WHOST_SESSION_POOL_MAX - 1) * sizeof(engine->pool[0]));
+    engine->pool[WHOST_SESSION_POOL_MAX - 1].handle = handle;
+    engine->pool[WHOST_SESSION_POOL_MAX - 1].config_hash = config_hash;
+}
+
 uint64_t whost_session_open(whost_engine *engine)
 {
     wsession_config config;
     uint64_t handle = 0;
+    uint64_t config_hash;
     size_t i;
     whost_session *entry = NULL;
     int rc;
@@ -320,7 +413,7 @@ uint64_t whost_session_open(whost_engine *engine)
         return 0;
     }
     for (i = 0; i < WHOST_MAX_SESSIONS; i++) {
-        if (engine->sessions[i].handle == 0) {
+        if (engine->sessions[i].wire_id == 0) {
             entry = &engine->sessions[i];
             break;
         }
@@ -329,14 +422,34 @@ uint64_t whost_session_open(whost_engine *engine)
         return 0;
     }
     whost_engine_session_config(engine, &config);
+    config_hash = session_config_hash(&config);
+    memset(entry, 0, sizeof(*entry));
+
+    /*
+     * S13：先看空闲池里有没有相同配置的会话。引擎的 destroy_session
+     * 不归还全部资源（每次 create+destroy 常驻 RSS +550~610 KB），
+     * 而复用只需要一次 reset，连 0.2 ms 都不到。
+     */
+    handle = session_pool_take(engine, config_hash);
+    if (handle != 0) {
+        entry->handle = handle;
+        entry->config_hash = config_hash;
+        engine->session_count++;
+        engine->next_session_id++;
+        entry->wire_id = engine->next_session_id - 1;
+        wlog_verbose("phase=host session=0x%" PRIx64 " reused wire=%" PRIu64,
+                     handle, entry->wire_id);
+        return entry->wire_id;
+    }
+
     engine->active = NULL;
     rc = wsession_create(engine->macho, engine->api, &config, &handle);
     if (rc != WERR_OK || handle == 0) {
         wlog_error("phase=host step=create_session rc=%d", rc);
         return 0;
     }
-    memset(entry, 0, sizeof(*entry));
     entry->handle = handle;
+    entry->config_hash = config_hash;
     rc = wsession_add_listener(engine->macho, engine->api, handle,
                                host_listener, engine);
     if (rc != WERR_OK) {
@@ -347,22 +460,35 @@ uint64_t whost_session_open(whost_engine *engine)
     }
     engine->session_count++;
     engine->next_session_id++;
+    entry->wire_id = engine->next_session_id - 1;
     wlog_info("phase=host session=0x%" PRIx64 " opened", handle);
-    return engine->next_session_id - 1;
+    return entry->wire_id;
 }
 
 void whost_session_close(whost_engine *engine, uint64_t session)
 {
     whost_session *entry = whost_session_by_id(engine, session);
+    uint64_t handle;
+    uint64_t config_hash;
 
     if (entry == NULL || entry->handle == 0) {
         return;
     }
+    handle = entry->handle;
+    config_hash = entry->config_hash;
     if (engine->active == entry) {
         engine->active = NULL;
     }
-    wsession_destroy(engine->macho, engine->api, entry->handle);
-    wlog_info("phase=host session=0x%" PRIx64 " closed", entry->handle);
+    /*
+     * S13：关闭的会话不销毁，复位后进空闲池。复位期间 active 已清空，
+     * 引擎即便回调候选事件也不会写回这个 entry。
+     */
+    if (wsession_reset(engine->macho, engine->api, handle) != WERR_OK) {
+        wsession_destroy(engine->macho, engine->api, handle);
+    } else {
+        session_pool_put(engine, handle, config_hash);
+    }
+    wlog_info("phase=host session=0x%" PRIx64 " closed", handle);
     memset(entry, 0, sizeof(*entry));
     if (engine->session_count > 0) {
         engine->session_count--;
@@ -580,4 +706,71 @@ int whost_set_option(whost_engine *engine, uint64_t session, int key,
     }
     return wsession_set_bool_option(engine->macho, engine->api,
                                     entry->handle, key, value);
+}
+
+/*
+ * S13：启动就绪探测。
+ *
+ * 为什么不是“等某个标志”：引擎导出表里只有 user_hot_word 的增删查
+ * （wxime_get_user_hot_word / import / set / reset_user_dict），没有
+ * “加载完成”状态；官方 App 等的 loguru 文本 "User hot word loaded"
+ * 宿主也拿不到（Impl+0x70 的 appender 已被替换成 no-op）。用户词库的
+ * 静态索引本身在 wtype_load_dicts 里同步加载完，剩余异步任务（CompactKV
+ * 大词典、NNLM 模型）都在引擎自己的线程里，不阻塞会话。
+ *
+ * 能观测到的最强信号就是真实请求路径本身：建一个探针会话，喂一个按键，
+ * 确认引擎同步回调出了候选更新与预编辑串，再关掉。成功即证明
+ * create_session / process_input / 候选迭代器 / 事件回调这条链路可用；
+ * 失败按 1 ms 退避重试，超时返回错误让监督进程按启动失败重启。
+ */
+int whost_engine_wait_ready(whost_engine *engine, int timeout_ms)
+{
+    int64_t start;
+    int64_t deadline;
+    unsigned attempts = 0;
+    int last_rc = WERR_RESULT;
+
+    if (engine == NULL) {
+        return WERR_INPUT;
+    }
+    if (timeout_ms <= 0) {
+        timeout_ms = 1;
+    }
+    start = wtiming_now_us();
+    deadline = start + (int64_t)timeout_ms * 1000;
+    for (;;) {
+        uint64_t wire = whost_session_open(engine);
+
+        attempts++;
+        if (wire != 0) {
+            whost_session *entry = whost_session_by_id(engine, wire);
+            size_t candidates = 0;
+            int rc = whost_key(engine, wire, 'n');
+
+            if (entry != NULL) {
+                candidates = entry->candidate_count;
+            }
+            if (rc == WERR_OK && entry != NULL && entry->preedit_len == 1
+                && entry->preedit[0] == 'n') {
+                whost_session_close(engine, wire);
+                wtiming_log("worker", "ready_probe", start);
+                wlog_info("phase=worker step=ready_probe attempts=%u"
+                          " candidates=%zu", attempts, candidates);
+                return WERR_OK;
+            }
+            last_rc = rc != WERR_OK ? rc : WERR_RESULT;
+            whost_session_close(engine, wire);
+        } else {
+            last_rc = WERR_CALL;
+        }
+        if (wtiming_now_us() >= deadline) {
+            break;
+        }
+        usleep(1000);
+    }
+    wlog_error("phase=worker step=ready_probe attempts=%u"
+               " detail=\"引擎在 %d ms 内没有接受探针会话\"", attempts,
+               timeout_ms);
+    wtiming_log("worker", "ready_probe_failed", start);
+    return last_rc;
 }
