@@ -38,6 +38,17 @@ HOST_RESPONSE_CAP = 1 << 20
 SELFTEST_TIMEOUT = 10.0   # selftest 每次往返的上限（宿主本地，正常约 2ms）
 ENGINE_TIMEOUT = 1.0      # 交互路径的上限：宿主卡死时最多阻塞 1 秒
 RETRY_INTERVAL = 1.0      # 宿主不可达后的重试间隔
+DEFAULT_PAGE_SIZE = 5     # 微信输入法默认每页 5 条候选
+# 中文标点：半角键 → 全角标点。微信输入法在中文态直接输出全角标点。
+PUNCTUATION = {
+    ",": "，", ".": "。", "?": "？", "!": "！", ";": "；", ":": "：",
+    "'": "’", '"': "”", "(": "（", ")": "）", "[": "【", "]": "】",
+    "<": "《", ">": "》", "\\": "、", "/": "、", "~": "～", "`": "·",
+    "^": "……", "_": "——", "$": "￥", "%": "％", "#": "＃", "@": "＠",
+    "&": "＆", "*": "＊", "+": "＋", "=": "＝", "-": "－",
+}
+PAGE_SIZE_MIN = 3
+PAGE_SIZE_MAX = 9
 
 try:
     import gi
@@ -324,6 +335,14 @@ if IBus is not None:
             self._client = None
             self._preedit = ""
             self._candidates = []
+            # 当前页第一条候选在整个候选列表里的下标（分页游标）。
+            self._cursor = 0
+            # 每页候选数：默认沿用微信输入法的 5，连上宿主后读配置覆盖。
+            self._page_size = DEFAULT_PAGE_SIZE
+            # Shift 轻按切换中/英：英文态所有按键直接交给应用。
+            self._english = False
+            self._shift_pressed_at = 0.0
+            self._shift_used = False
             self._retry_at = 0.0
 
         # ---- 宿主生命周期 --------------------------------------------
@@ -347,7 +366,22 @@ if IBus is not None:
             self._client = client
             self._retry_at = 0.0
             debug("宿主会话已打开: session=%s", client.session)
+            self._load_page_size(client)
             return True
+
+        def _load_page_size(self, client):
+            try:
+                response = client.call("config_get")
+            except (OSError, HostError) as error:
+                debug("读取配置失败，沿用默认每页 %d 条: %s",
+                      DEFAULT_PAGE_SIZE, error)
+                return
+            try:
+                size = int(response.get("page_size", DEFAULT_PAGE_SIZE))
+            except (TypeError, ValueError):
+                return
+            if PAGE_SIZE_MIN <= size <= PAGE_SIZE_MAX:
+                self._page_size = size
 
         def _drop_session(self, backoff):
             client = self._client
@@ -382,10 +416,103 @@ if IBus is not None:
             if not self._candidates:
                 self.hide_lookup_table()
                 return
-            table = IBus.LookupTable.new(9, 0, True, False)
+            table = IBus.LookupTable.new(self._page_size, 0, True, False)
+            # 微信输入法的候选窗是横排；IBus 默认跟随面板，这里显式指定，
+            # 否则 GNOME 会渲染成竖排单列（不是我们要的形态）。
+            table.set_orientation(IBus.Orientation.HORIZONTAL)
             for candidate in self._candidates:
                 table.append_candidate(IBus.Text.new_from_string(candidate))
+            table.set_cursor_pos(self._cursor)
             self.update_lookup_table(table, True)
+
+        def _commit_punctuation(self, text):
+            """上屏标点/大写字母：组合中先把当前候选上屏，再输出该字符。"""
+            if self._preedit and self._candidates:
+                try:
+                    response = self._client.select(index=self._cursor + 1)
+                    committed = response.get("committed") or ""
+                except (OSError, HostError) as error:
+                    debug("标点前上屏失败，降级: %s", error)
+                    self._drop_session(backoff=True)
+                    self._preedit = ""
+                    self._candidates = []
+                    self._cursor = 0
+                    self._clear_display()
+                    self.commit_text(IBus.Text.new_from_string(text))
+                    return True
+                self._preedit = ""
+                self._candidates = []
+                self._cursor = 0
+                self._clear_display()
+                if committed:
+                    self.commit_text(IBus.Text.new_from_string(committed))
+                self.commit_text(IBus.Text.new_from_string(text))
+                return True
+            if self._preedit or self._candidates:
+                self._reset_host()
+                self._preedit = ""
+                self._candidates = []
+                self._cursor = 0
+                self._clear_display()
+            self.commit_text(IBus.Text.new_from_string(text))
+            return True
+
+        def _backspace(self):
+            """退格删除最后一个字母。
+
+            宿主目前没有"删一个字符"的接口，所以先把会话复位，再把剩下的
+            字母重新打一遍（候选会随之重算）。这样退格是逐字符的，符合预期；
+            代价是一次重查，实测 1~2ms，感觉不出来。
+            """
+            if not self._preedit:
+                self._reset_host()
+                self._candidates = []
+                self._cursor = 0
+                self._clear_display()
+                return True
+            remaining = self._preedit[:-1]
+            self._reset_host()
+            self._preedit = ""
+            self._candidates = []
+            self._cursor = 0
+            self._clear_display()
+            if not remaining:
+                return True
+            if not self._ensure_session():
+                return True
+            response = None
+            for ch in remaining:
+                try:
+                    response = self._client.key(ch)
+                except (OSError, HostError) as error:
+                    debug("退格重打失败，降级: %s", error)
+                    self._drop_session(backoff=True)
+                    self._clear_display()
+                    return True
+            self._preedit = (response or {}).get("preedit") or remaining
+            self._candidates = candidate_texts(response or {})
+            self._cursor = 0
+            self._update_display()
+            return True
+
+        def _page(self, direction):
+            """按页移动候选游标；不可再翻时吞掉按键，避免混进正文。"""
+            if not self._candidates:
+                return False
+            total = len(self._candidates)
+            step = self._page_size * direction
+            target = self._cursor + step
+            if target < 0:
+                target = 0
+            if target >= total:
+                # 已到最后一页：维持在最后一页的起始位置。
+                last_page = ((total - 1) // self._page_size) * self._page_size
+                target = last_page
+            if target == self._cursor:
+                return True
+            self._cursor = target
+            self._update_display()
+            return True
 
         # ---- 选词 ----------------------------------------------------
 
@@ -403,6 +530,7 @@ if IBus is not None:
             debug("选第 %d 条候选: %r", index, committed)
             self._preedit = ""
             self._candidates = []
+            self._cursor = 0
             self._clear_display()
             if committed:
                 self.commit_text(IBus.Text.new_from_string(committed))
@@ -422,20 +550,46 @@ if IBus is not None:
         def do_process_key_event(self, keyval, keycode, state):
             del keycode  # 宿主只吃字符，不需要硬件 keycode
             state = int(state)
+
+            # Shift 轻按切中/英：按下记时间，抬起时若没打过字就切换。
+            if keyval in (IBus.KEY_Shift_L, IBus.KEY_Shift_R):
+                if state & int(IBus.ModifierType.RELEASE_MASK):
+                    quick = (time.monotonic() - self._shift_pressed_at) < 0.4
+                    if quick and not self._shift_used and not self._preedit:
+                        self._english = not self._english
+                        self._clear_display()
+                    self._shift_pressed_at = 0.0
+                    self._shift_used = False
+                else:
+                    self._shift_pressed_at = time.monotonic()
+                    self._shift_used = False
+                return False
+            if state & int(IBus.ModifierType.SHIFT_MASK):
+                # Shift 参与组合（打大写字母），不算"轻按"。
+                self._shift_used = True
             if state & int(IBus.ModifierType.RELEASE_MASK):
                 return False
             if state & int(_IGNORED_MODIFIERS):
                 return False
+            if self._english:
+                # 英文态：一个键都不拦，全部交给应用。
+                return False
 
-            if keyval in (IBus.KEY_Escape, IBus.KEY_BackSpace):
-                # 没有正在进行的组合时交还应用（例如退格删正文）。
+            if keyval == IBus.KEY_Escape:
+                # 没有正在进行的组合时交还应用。
                 if not self._preedit and not self._candidates:
                     return False
                 self._reset_host()
                 self._preedit = ""
                 self._candidates = []
+                self._cursor = 0
                 self._clear_display()
                 return True
+
+            if keyval == IBus.KEY_BackSpace:
+                if not self._preedit and not self._candidates:
+                    return False
+                return self._backspace()
 
             character = keyval_character(IBus, keyval)
             if not character:
@@ -445,7 +599,8 @@ if IBus is not None:
             if len(character) == 1 and "1" <= character <= "9":
                 if not self._preedit and not self._candidates:
                     return False
-                index = ord(character) - ord("0")
+                offset = ord(character) - ord("0") - 1
+                index = self._cursor + offset + 1
                 if index > len(self._candidates):
                     # 候选不够时吞掉数字，避免把数字插进正在组合的预编辑。
                     return True
@@ -455,7 +610,25 @@ if IBus is not None:
             if character == " ":
                 if not self._candidates:
                     return False
-                return self._commit_index(1)
+                return self._commit_index(self._cursor + 1)
+
+            # 翻页：Page_Down/Page_Up 与 = / -（微信输入法的习惯键位）。
+            if keyval in (IBus.KEY_Page_Down, IBus.KEY_Page_Up):
+                return self._page(-1 if keyval == IBus.KEY_Page_Up else 1)
+            # 只有正在组合（有候选）时 = / - 才翻页；否则按标点处理。
+            if self._candidates and character == "=":
+                return self._page(1)
+            if self._candidates and character == "-":
+                return self._page(-1)
+
+            # 中文标点：组合中先上屏当前候选，再输出全角标点。
+            converted = PUNCTUATION.get(character)
+            if converted is not None:
+                return self._commit_punctuation(converted)
+
+            # 大写字母：中文态下直接作为英文上屏（与微信输入法一致）。
+            if "A" <= character <= "Z":
+                return self._commit_punctuation(character)
 
             # 其余可打印 ASCII 交给宿主。
             if not 0x20 <= ord(character) <= 0x7E:
@@ -471,6 +644,7 @@ if IBus is not None:
                 return False
             self._preedit = response.get("preedit") or ""
             self._candidates = candidate_texts(response)
+            self._cursor = 0
             self._update_display()
             return True
 
