@@ -472,8 +472,11 @@ if IBus is not None:
             self._candidates = []
             self._cursor = 0
             self._caret = 0
-            self._clear_display()
+            # 注意：这里**不能** _clear_display()。退格时先隐藏候选窗、
+            # 重打一遍再显示，会造成肉眼可见的闪烁（实机反馈）。
+            # 旧候选保持显示，等新结果算好一次性刷新。
             if not text:
+                self._clear_display()
                 return True
             if not self._ensure_session():
                 return True
