@@ -132,6 +132,9 @@ typedef struct {
     uint64_t add_cell_dict;
     uint64_t config_dict;
     uint64_t reset_user_id;
+    uint64_t reset_session;
+    uint64_t destroy_session;
+    uint64_t set_bool_option;
 } wsession_api;
 
 /*
@@ -249,6 +252,13 @@ _Static_assert(offsetof(wsession_candidate, value_50) == 0x50,
  */
 int wsession_candidate_next(const wmacho *macho, const wsession_api *api,
                             uint64_t iterator, wsession_candidate *out);
+
+int wsession_reset(const wmacho *macho, const wsession_api *api,
+                   uint64_t session);
+int wsession_destroy(const wmacho *macho, const wsession_api *api,
+                     uint64_t session);
+int wsession_set_bool_option(const wmacho *macho, const wsession_api *api,
+                             uint64_t session, int key, bool value);
 
 /* 选中候选（官方 12 参数形态，后 7 个为空）。 */
 int wsession_select(const wmacho *macho, const wsession_api *api,

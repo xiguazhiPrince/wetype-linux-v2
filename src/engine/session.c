@@ -264,6 +264,56 @@ int wsession_reset_user_id(const wmacho *macho, const wsession_api *api,
     return WERR_OK;
 }
 
+int wsession_reset(const wmacho *macho, const wsession_api *api,
+                   uint64_t session)
+{
+    uint64_t args[1];
+    uint64_t rax = 0;
+
+    if (macho == NULL || api == NULL || session == 0
+        || api->reset_session == 0) {
+        return WERR_INPUT;
+    }
+    args[0] = session;
+    return wcall_multi(api->reset_session, 1, args, &rax) == WERR_OK
+               ? WERR_OK
+               : WERR_CALL;
+}
+
+int wsession_destroy(const wmacho *macho, const wsession_api *api,
+                     uint64_t session)
+{
+    uint64_t args[1];
+    uint64_t rax = 0;
+
+    if (macho == NULL || api == NULL || session == 0
+        || api->destroy_session == 0) {
+        return WERR_INPUT;
+    }
+    args[0] = session;
+    return wcall_multi(api->destroy_session, 1, args, &rax) == WERR_OK
+               ? WERR_OK
+               : WERR_CALL;
+}
+
+int wsession_set_bool_option(const wmacho *macho, const wsession_api *api,
+                             uint64_t session, int key, bool value)
+{
+    uint64_t args[3];
+    uint64_t rax = 0;
+
+    if (macho == NULL || api == NULL || session == 0
+        || api->set_bool_option == 0) {
+        return WERR_INPUT;
+    }
+    args[0] = session;
+    args[1] = (uint32_t)key;
+    args[2] = value ? 1 : 0;
+    return wcall_multi(api->set_bool_option, 3, args, &rax) == WERR_OK
+               ? WERR_OK
+               : WERR_CALL;
+}
+
 int wsession_select(const wmacho *macho, const wsession_api *api,
                     uint64_t session, const char *text, uint32_t text_len,
                     const char *id, uint32_t id_len)

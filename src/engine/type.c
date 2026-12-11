@@ -791,6 +791,18 @@ static void init_fake_appender(void)
     g_fake_appender_ready = true;
 }
 
+int wtype_install_global_user_id(void)
+{
+    return install_global_user_id();
+}
+
+int wtype_load_dicts(const wmacho *macho, const wsession_api *api,
+                     const char *dict_dir, const char *user_dict_path,
+                     bool load_all)
+{
+    return load_dicts(macho, api, dict_dir, user_dict_path, load_all);
+}
+
 int wtype_patch_log_appender(void)
 {
     uint64_t manager = 0;

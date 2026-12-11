@@ -33,6 +33,9 @@ WETYPE_SRCS := \
 	src/engine/required.c \
 	src/engine/session.c \
 	src/engine/type.c \
+	src/host/engine.c \
+	src/host/protocol.c \
+	src/host/server.c \
 	src/shim/resolver.c \
 	src/shim/trap.c \
 	src/shim/data.c \

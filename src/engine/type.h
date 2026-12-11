@@ -71,4 +71,12 @@ bool wtype_locate_dict_dir(const char *app, const char *explicit_dir,
  */
 int wtype_patch_log_appender(void);
 
+/* 宿主复用：装 index.json 全量非 cell 词典（含 synth），供 host 子命令使用。 */
+int wtype_load_dicts(const wmacho *macho, const wsession_api *api,
+                     const char *dict_dir, const char *user_dict_path,
+                     bool load_all);
+
+/* 宿主复用：把 UserID 写进引擎全局槽（S06 的 install_global_user_id）。 */
+int wtype_install_global_user_id(void);
+
 #endif /* WETYPE_ENGINE_TYPE_H */

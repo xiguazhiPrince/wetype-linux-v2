@@ -4,6 +4,7 @@
 #include "engine/init.h"
 #include "engine/session.h"
 #include "engine/type.h"
+#include "host/host.h"
 #include "image/image.h"
 #include "macho/macho.h"
 #include "shim/data.h"
@@ -33,6 +34,7 @@ typedef struct {
     const char *engine_dir;
     const char *text;
     const char *dict_dir;
+    const char *socket_path;
     int select;
     bool json;
     bool verbose;
@@ -52,7 +54,8 @@ typedef enum {
     CMD_INIT,
     CMD_TYPE,
     CMD_RUNTIME_REPORT,
-    CMD_DICTS
+    CMD_DICTS,
+    CMD_HOST
 } wcommand;
 
 static void print_usage(FILE *stream)
@@ -163,6 +166,19 @@ static bool parse_options(int argc, char **argv, options *opt,
         }
         if (strncmp(arg, "--app=", 6) == 0) {
             opt->app = arg + 6;
+            continue;
+        }
+        if (strcmp(arg, "--socket") == 0) {
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--socket detail=\"missing"
+                           " value\"");
+                return false;
+            }
+            opt->socket_path = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--socket=", 9) == 0) {
+            opt->socket_path = arg + 9;
             continue;
         }
         if (strcmp(arg, "--arch") == 0) {
@@ -1655,6 +1671,51 @@ done:
     _exit(rc);
 }
 
+static int run_host(const options *opt)
+{
+    prepared_image prep;
+    wsession_api api;
+    char engine_dir[4096];
+    int rc;
+
+    if (opt->app == NULL) {
+        wlog_error("phase=args key=--app detail=\"host 需要 --app\"");
+        return WERR_USAGE;
+    }
+    engine_dir[0] = '\0';
+    if (!wtype_default_engine_dir(engine_dir, sizeof(engine_dir))) {
+        wlog_error("phase=args detail=\"无法确定引擎目录\"");
+        return WERR_INPUT;
+    }
+    prepared_init(&prep);
+    rc = prepared_open(&prep, opt);
+    if (rc != WERR_OK) {
+        return rc;
+    }
+    rc = wsession_api_resolve(&prep.macho, &api);
+    if (rc != WERR_OK) {
+        return rc;
+    }
+    rc = whost_run(opt->app, &prep.macho, &api, opt->socket_path, opt->json,
+                   opt->verbose, engine_dir);
+    if (rc == WERR_CALL) {
+        const wcall_fault *fault = wcall_last_fault();
+
+        fprintf(stderr, "SIGNAL sig=%d addr=0x%" PRIx64 " pc=0x%" PRIx64
+                " phase=%s\n", fault->sig, fault->addr, fault->pc,
+                fault->during_call ? "call" : "read");
+        print_register_snapshot(fault);
+        fflush(stderr);
+    }
+    /*
+     * 与 type 一样不 munmap：引擎的 async worker 线程还在跑，提前解除
+     * 映射会让它们踩到已释放的代码页。宿主退出也会走 _exit，避免 atexit
+     * 里 loguru/引擎线程的析构把进程卡住。
+     */
+    fflush(NULL);
+    _exit(rc);
+}
+
 int main(int argc, char **argv)
 {
     options opt;
@@ -1684,6 +1745,8 @@ int main(int argc, char **argv)
         command = CMD_RUNTIME_REPORT;
     } else if (strcmp(argv[1], "dicts") == 0) {
         command = CMD_DICTS;
+    } else if (strcmp(argv[1], "host") == 0) {
+        command = CMD_HOST;
     } else {
         wlog_error("phase=args subcommand=\"%s\" detail=\"unknown subcommand\"",
                    argv[1]);
@@ -1784,6 +1847,8 @@ int main(int argc, char **argv)
         return run_runtime_report(&opt);
     case CMD_DICTS:
         return run_dicts(&opt);
+    case CMD_HOST:
+        return run_host(&opt);
     default:
         return run_init(&opt);
     }
