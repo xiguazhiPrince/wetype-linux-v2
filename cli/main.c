@@ -7,6 +7,7 @@
 #include "engine/type.h"
 #include "host/host.h"
 #include "image/image.h"
+#include "install/install.h"
 #include "macho/macho.h"
 #include "shim/data.h"
 #include "shim/resolver.h"
@@ -79,7 +80,7 @@ typedef enum {
 static void print_usage(FILE *stream)
 {
     fputs(
-        "wetype - WeType Mach-O image loader (S05)\n"
+        "wetype - WeType Linux 运行时、fcitx5 插件与安装工具\n"
         "\n"
         "usage:\n"
         "  wetype load --app <WeType.app | Mach-O> [--arch x86_64|arm64]\n"
@@ -118,6 +119,12 @@ static void print_usage(FILE *stream)
         "  wetype clip list [--json] [--limit N]\n"
         "  wetype clip get <index>\n"
         "  wetype clip clear\n"
+        "  wetype install [--app <WeType.app>] [--prefix <dir>] [--copy]\n"
+        "              [--no-plugin] [--no-autostart]\n"
+        "              [--enable-autostart] [--json]\n"
+        "  wetype doctor [--prefix <dir>] [--socket <path>] [--json]\n"
+        "  wetype uninstall [--prefix <dir>] [--keep-config] [--json]\n"
+        "  wetype version [--app <WeType.app>] [--json]\n"
         "  wetype --help\n"
         "\n"
         "exit codes:\n"
@@ -737,16 +744,17 @@ static void prepared_free(prepared_image *prep)
  * 打开映像 → 按段映射 → 解析导入符号 → 安装陷阱桩 → rebase → 急切绑定。
  * bind 与 call 共用这条流水线，让“能调用的前提”只有一份实现。
  */
-static int prepared_open(prepared_image *prep, const options *opt)
+static int prepared_open_app(prepared_image *prep, const char *app,
+                             const char *arch)
 {
     char binary[4096];
     size_t i;
     int rc;
 
-    if (!util_path_resolve_app(opt->app, binary, sizeof(binary))) {
+    if (app == NULL || !util_path_resolve_app(app, binary, sizeof(binary))) {
         return WERR_INPUT;
     }
-    rc = macho_open(binary, opt->arch, &prep->macho);
+    rc = macho_open(binary, arch, &prep->macho);
     if (rc != WERR_OK) {
         return rc;
     }
@@ -815,6 +823,66 @@ static int prepared_open(prepared_image *prep, const options *opt)
         return WERR_BIND;
     }
     return WERR_OK;
+}
+
+static int prepared_open(prepared_image *prep, const options *opt)
+{
+    return prepared_open_app(prep, opt->app, opt->arch);
+}
+
+/*
+ * 用与 S04 `call` 相同的映射/绑定/信号保护流程读取 wxime_get_version。
+ * install 写 config.json 与 doctor 现场体检都用这一份实现，避免出现
+ * “安装时写的版本”和“体检时探测的版本”两套路径。
+ */
+static int engine_probe_version(const char *app, char *out, size_t out_cap,
+                                char *err, size_t err_cap)
+{
+    prepared_image prep;
+    wmacho_symbol symbol;
+    wcall_result result;
+    int rc;
+
+    if (out == NULL || out_cap == 0) {
+        return WERR_INPUT;
+    }
+    out[0] = '\0';
+    if (err != NULL && err_cap > 0) {
+        err[0] = '\0';
+    }
+    prepared_init(&prep);
+    rc = prepared_open_app(&prep, app, WMACHO_DEFAULT_ARCH);
+    if (rc == WERR_OK) {
+        rc = macho_find_export(&prep.macho, "wxime_get_version", &symbol);
+    }
+    if (rc == WERR_OK) {
+        rc = wcall_cstring(symbol.value, &result);
+    }
+    if (rc == WERR_OK) {
+        if (result.text[0] == '\0') {
+            rc = WERR_RESULT;
+            if (err != NULL && err_cap > 0) {
+                snprintf(err, err_cap, "wxime_get_version 返回空字符串");
+            }
+        } else if (snprintf(out, out_cap, "%s", result.text) <= 0) {
+            rc = WERR_RESULT;
+        }
+    } else {
+        if (rc == WERR_CALL) {
+            const wcall_fault *fault = wcall_last_fault();
+
+            if (err != NULL && err_cap > 0) {
+                snprintf(err, err_cap,
+                         "调用 wxime_get_version 触发信号 sig=%d addr=0x%"
+                         PRIx64, fault->sig, fault->addr);
+            }
+        } else if (err != NULL && err_cap > 0) {
+            snprintf(err, err_cap,
+                     "读取 wxime_get_version 失败（rc=%d）", rc);
+        }
+    }
+    prepared_free(&prep);
+    return rc;
 }
 
 static int run_bind(const options *opt)
@@ -2926,6 +2994,454 @@ static int run_config(int argc, char **argv)
     return flush_stdout();
 }
 
+/* ------------------------------------------------------------------ */
+/* install / doctor / uninstall / version（S12）                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *app;
+    const char *prefix;
+    bool copy;
+    bool no_plugin;
+    bool no_autostart;
+    bool enable_autostart;
+    bool json;
+    bool help;
+} install_args;
+
+static void print_install_help_error(void)
+{
+    fprintf(stderr,
+            "install: 用法\n"
+            "  wetype install [--app <WeType.app>] [--prefix <dir>] [--copy]\n"
+            "      [--no-plugin] [--no-autostart] [--enable-autostart]\n"
+            "      [--json]\n");
+}
+
+/* 处理 "--name value" 与 "--name=value" 两种写法。 */
+static bool take_option_value(int argc, char **argv, int *index,
+                              const char *arg, const char *name,
+                              const char **out)
+{
+    size_t length = strlen(name);
+
+    if (strcmp(arg, name) == 0) {
+        if (*index + 1 >= argc) {
+            wlog_error("phase=args key=%s detail=\"missing value\"", name);
+            return false;
+        }
+        *out = argv[++(*index)];
+        return true;
+    }
+    if (strncmp(arg, name, length) == 0 && arg[length] == '=') {
+        *out = arg + length + 1;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_install_args(int argc, char **argv, install_args *args)
+{
+    int i;
+
+    memset(args, 0, sizeof(*args));
+    for (i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--json") == 0) {
+            args->json = true;
+            continue;
+        }
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            args->help = true;
+            continue;
+        }
+        if (strcmp(arg, "--copy") == 0) {
+            args->copy = true;
+            continue;
+        }
+        if (strcmp(arg, "--no-plugin") == 0) {
+            args->no_plugin = true;
+            continue;
+        }
+        if (strcmp(arg, "--no-autostart") == 0) {
+            args->no_autostart = true;
+            continue;
+        }
+        if (strcmp(arg, "--enable-autostart") == 0) {
+            args->enable_autostart = true;
+            continue;
+        }
+        if (take_option_value(argc, argv, &i, arg, "--app", &args->app)) {
+            continue;
+        }
+        if (take_option_value(argc, argv, &i, arg, "--prefix",
+                              &args->prefix)) {
+            continue;
+        }
+        wlog_error("phase=args arg=\"%s\" detail=\"unknown option\"", arg);
+        return false;
+    }
+    if (args->no_autostart && args->enable_autostart) {
+        wlog_error("phase=args detail=\"--no-autostart 与 --enable-autostart"
+                   " 不能同时使用\"");
+        return false;
+    }
+    return true;
+}
+
+static int flush_stdout_checked(const char *phase)
+{
+    if (fflush(stdout) != 0) {
+        int saved = errno;
+
+        wlog_error("phase=%s fd=stdout errno=%d detail=\"%s\"", phase, saved,
+                   strerror(saved));
+        return WERR_RESULT;
+    }
+    return WERR_OK;
+}
+
+static void print_probe_failure_json(const char *error)
+{
+    fputs("{\"ok\":false,\"error\":", stdout);
+    json_string(stdout, error);
+    fputs("}\n", stdout);
+}
+
+/* install 与 doctor 共用：解析 prefix，并尽量读出已有 config。 */
+static int resolve_install_prefix(const char *raw, char *out, size_t cap,
+                                  char *err, size_t err_cap)
+{
+    char discovered[4096];
+
+    if (raw == NULL || raw[0] == '\0') {
+        if (!winstall_prefix_discover(discovered, sizeof(discovered))) {
+            if (err != NULL && err_cap > 0) {
+                snprintf(err, err_cap, "无法确定安装 prefix");
+            }
+            return WERR_INPUT;
+        }
+        raw = discovered;
+    }
+    if (!winstall_prefix_absolute(raw, out, cap)) {
+        if (err != NULL && err_cap > 0) {
+            snprintf(err, err_cap, "prefix 路径无效: %.300s", raw);
+        }
+        return WERR_INPUT;
+    }
+    return WERR_OK;
+}
+
+static int run_install(int argc, char **argv)
+{
+    install_args args;
+    char prefix[4096];
+    char error[WINSTALL_ERROR_CAP] = "";
+    char version[WINSTALL_VERSION_CAP];
+    winstall_config installed_config;
+    const char *app;
+    int rc;
+    winstall_options options;
+
+    if (!parse_install_args(argc, argv, &args)) {
+        print_install_help_error();
+        return WERR_USAGE;
+    }
+    if (args.help) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    rc = resolve_install_prefix(args.prefix, prefix, sizeof(prefix), error,
+                                sizeof(error));
+    if (rc != WERR_OK) {
+        if (args.json) {
+            print_probe_failure_json(error);
+        } else {
+            fprintf(stderr, "install: %s\n", error);
+        }
+        flush_stdout_checked("install");
+        return rc;
+    }
+    app = args.app;
+    if (app == NULL || app[0] == '\0') {
+        if (winstall_config_read(prefix, &installed_config) == WERR_OK
+            && installed_config.app_path[0] != '\0') {
+            app = installed_config.app_path;
+        }
+    }
+    if (app == NULL || app[0] == '\0') {
+        wlog_error("phase=args key=--app detail=\"install 需要 --app\"");
+        print_install_help_error();
+        return WERR_USAGE;
+    }
+    rc = engine_probe_version(app, version, sizeof(version), error,
+                              sizeof(error));
+    if (rc != WERR_OK) {
+        wlog_error("phase=install step=version app=\"%s\" rc=%d"
+                   " detail=\"%s\"", app, rc, error);
+        if (args.json) {
+            print_probe_failure_json(error);
+        } else {
+            fprintf(stderr, "install: 无法从 App 读取引擎版本: %s\n", error);
+        }
+        flush_stdout_checked("install");
+        return WERR_RESULT;
+    }
+    memset(&options, 0, sizeof(options));
+    options.app = app;
+    options.prefix = prefix;
+    options.copy = args.copy;
+    options.no_plugin = args.no_plugin;
+    options.no_autostart = args.no_autostart;
+    options.enable_autostart = args.enable_autostart;
+    options.json = args.json;
+    return winstall_run(&options, version);
+}
+
+typedef struct {
+    const char *prefix;
+    const char *socket_path;
+    bool json;
+    bool help;
+} doctor_args;
+
+static void print_doctor_help_error(void)
+{
+    fprintf(stderr,
+            "doctor: 用法\n"
+            "  wetype doctor [--prefix <dir>] [--socket <path>] [--json]\n");
+}
+
+static bool parse_doctor_args(int argc, char **argv, doctor_args *args)
+{
+    int i;
+
+    memset(args, 0, sizeof(*args));
+    for (i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--json") == 0) {
+            args->json = true;
+            continue;
+        }
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            args->help = true;
+            continue;
+        }
+        if (take_option_value(argc, argv, &i, arg, "--prefix",
+                              &args->prefix)) {
+            continue;
+        }
+        if (take_option_value(argc, argv, &i, arg, "--socket",
+                              &args->socket_path)) {
+            continue;
+        }
+        wlog_error("phase=args arg=\"%s\" detail=\"unknown option\"", arg);
+        return false;
+    }
+    return true;
+}
+
+static int run_doctor(int argc, char **argv)
+{
+    doctor_args args;
+    char prefix[4096];
+    char error[WINSTALL_ERROR_CAP] = "";
+    winstall_config config;
+    wdoctor_probe probe;
+    wdoctor_options options;
+    int rc;
+
+    if (!parse_doctor_args(argc, argv, &args)) {
+        print_doctor_help_error();
+        return WERR_USAGE;
+    }
+    if (args.help) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    rc = resolve_install_prefix(args.prefix, prefix, sizeof(prefix), error,
+                                sizeof(error));
+    if (rc != WERR_OK) {
+        if (args.json) {
+            print_probe_failure_json(error);
+        } else {
+            fprintf(stderr, "doctor: %s\n", error);
+        }
+        flush_stdout_checked("doctor");
+        return rc;
+    }
+    memset(&probe, 0, sizeof(probe));
+    memset(&config, 0, sizeof(config));
+    rc = winstall_config_read(prefix, &config);
+    if (rc == WERR_OK && config.app_path[0] != '\0') {
+        probe.probed = true;
+        probe.ok = engine_probe_version(config.app_path, probe.version,
+                                        sizeof(probe.version), probe.error,
+                                        sizeof(probe.error))
+                   == WERR_OK;
+    }
+    memset(&options, 0, sizeof(options));
+    options.prefix = prefix;
+    options.socket_path = args.socket_path;
+    options.json = args.json;
+    return wdoctor_run(&options, rc == WERR_OK ? &config : NULL, &probe);
+}
+
+typedef struct {
+    const char *prefix;
+    bool keep_config;
+    bool json;
+    bool help;
+} uninstall_args;
+
+static void print_uninstall_help_error(void)
+{
+    fprintf(stderr,
+            "uninstall: 用法\n"
+            "  wetype uninstall [--prefix <dir>] [--keep-config] [--json]\n");
+}
+
+static bool parse_uninstall_args(int argc, char **argv,
+                                 uninstall_args *args)
+{
+    int i;
+
+    memset(args, 0, sizeof(*args));
+    for (i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--json") == 0) {
+            args->json = true;
+            continue;
+        }
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            args->help = true;
+            continue;
+        }
+        if (strcmp(arg, "--keep-config") == 0) {
+            args->keep_config = true;
+            continue;
+        }
+        if (take_option_value(argc, argv, &i, arg, "--prefix",
+                              &args->prefix)) {
+            continue;
+        }
+        wlog_error("phase=args arg=\"%s\" detail=\"unknown option\"", arg);
+        return false;
+    }
+    return true;
+}
+
+static int run_uninstall(int argc, char **argv)
+{
+    uninstall_args args;
+    wuninstall_options options;
+
+    if (!parse_uninstall_args(argc, argv, &args)) {
+        print_uninstall_help_error();
+        return WERR_USAGE;
+    }
+    if (args.help) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    memset(&options, 0, sizeof(options));
+    options.prefix = args.prefix;
+    options.keep_config = args.keep_config;
+    options.json = args.json;
+    return wuninstall_run(&options);
+}
+
+typedef struct {
+    const char *app;
+    bool json;
+    bool help;
+} version_args;
+
+static bool parse_version_args(int argc, char **argv, version_args *args)
+{
+    int i;
+
+    memset(args, 0, sizeof(*args));
+    for (i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--json") == 0) {
+            args->json = true;
+            continue;
+        }
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            args->help = true;
+            continue;
+        }
+        if (take_option_value(argc, argv, &i, arg, "--app", &args->app)) {
+            continue;
+        }
+        wlog_error("phase=args arg=\"%s\" detail=\"unknown option\"", arg);
+        return false;
+    }
+    return true;
+}
+
+static int run_version(int argc, char **argv)
+{
+    version_args args;
+    char prefix[4096];
+    char error[WINSTALL_ERROR_CAP] = "";
+    char version[WINSTALL_VERSION_CAP];
+    winstall_config config;
+    const char *app;
+    int rc;
+
+    if (!parse_version_args(argc, argv, &args)) {
+        fprintf(stderr, "version: 用法\n"
+                        "  wetype version [--app <WeType.app>] [--json]\n");
+        return WERR_USAGE;
+    }
+    if (args.help) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    app = args.app;
+    if (app == NULL || app[0] == '\0') {
+        rc = resolve_install_prefix(NULL, prefix, sizeof(prefix), error,
+                                    sizeof(error));
+        if (rc == WERR_OK
+            && winstall_config_read(prefix, &config) == WERR_OK
+            && config.app_path[0] != '\0') {
+            app = config.app_path;
+        }
+    }
+    if (app == NULL || app[0] == '\0') {
+        wlog_error("phase=args key=--app detail=\"version 需要 --app，"
+                   "或先运行 wetype install\"");
+        return WERR_USAGE;
+    }
+    rc = engine_probe_version(app, version, sizeof(version), error,
+                              sizeof(error));
+    if (rc != WERR_OK) {
+        if (args.json) {
+            print_probe_failure_json(error);
+        } else {
+            fprintf(stderr, "version: %s\n", error);
+        }
+        flush_stdout_checked("version");
+        return WERR_RESULT;
+    }
+    if (args.json) {
+        fputs("{\"ok\":true,\"app_path\":", stdout);
+        json_string(stdout, app);
+        fputs(",\"version\":", stdout);
+        json_string(stdout, version);
+        fputs("}\n", stdout);
+    } else {
+        printf("%s\n", version);
+    }
+    return flush_stdout_checked("version");
+}
+
 int main(int argc, char **argv)
 {
     options opt;
@@ -2949,6 +3465,18 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "config") == 0) {
         return run_config(argc, argv);
+    }
+    if (strcmp(argv[1], "install") == 0) {
+        return run_install(argc, argv);
+    }
+    if (strcmp(argv[1], "doctor") == 0) {
+        return run_doctor(argc, argv);
+    }
+    if (strcmp(argv[1], "uninstall") == 0) {
+        return run_uninstall(argc, argv);
+    }
+    if (strcmp(argv[1], "version") == 0) {
+        return run_version(argc, argv);
     }
     if (strcmp(argv[1], "load") == 0) {
         command = CMD_LOAD;
