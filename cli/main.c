@@ -3,6 +3,7 @@
 #include "engine/call.h"
 #include "engine/init.h"
 #include "engine/session.h"
+#include "client/client.h"
 #include "engine/type.h"
 #include "host/host.h"
 #include "image/image.h"
@@ -55,7 +56,8 @@ typedef enum {
     CMD_TYPE,
     CMD_RUNTIME_REPORT,
     CMD_DICTS,
-    CMD_HOST
+    CMD_HOST,
+    CMD_SELFTEST
 } wcommand;
 
 static void print_usage(FILE *stream)
@@ -133,7 +135,7 @@ static void json_string(FILE *stream, const char *value)
 }
 
 static bool parse_options(int argc, char **argv, options *opt,
-                          bool *want_help)
+                          bool *want_help, bool app_required)
 {
     int i;
 
@@ -329,7 +331,7 @@ static bool parse_options(int argc, char **argv, options *opt,
         return false;
     }
 
-    if (opt->app == NULL || opt->app[0] == '\0') {
+    if (app_required && (opt->app == NULL || opt->app[0] == '\0')) {
         wlog_error("phase=args detail=\"--app is required\"");
         return false;
     }
@@ -1671,6 +1673,16 @@ done:
     _exit(rc);
 }
 
+static int run_selftest(const options *opt)
+{
+    if (opt->socket_path == NULL) {
+        wlog_error("phase=args key=--socket detail=\"selftest 需要"
+                   " --socket\"");
+        return WERR_USAGE;
+    }
+    return wclient_selftest(opt->socket_path, opt->json);
+}
+
 static int run_host(const options *opt)
 {
     prepared_image prep;
@@ -1747,13 +1759,16 @@ int main(int argc, char **argv)
         command = CMD_DICTS;
     } else if (strcmp(argv[1], "host") == 0) {
         command = CMD_HOST;
+    } else if (strcmp(argv[1], "selftest") == 0) {
+        command = CMD_SELFTEST;
     } else {
         wlog_error("phase=args subcommand=\"%s\" detail=\"unknown subcommand\"",
                    argv[1]);
         print_usage(stderr);
         return WERR_USAGE;
     }
-    if (!parse_options(argc, argv, &opt, &want_help)) {
+    if (!parse_options(argc, argv, &opt, &want_help,
+                       command != CMD_SELFTEST)) {
         print_usage(stderr);
         return WERR_USAGE;
     }
@@ -1849,6 +1864,8 @@ int main(int argc, char **argv)
         return run_dicts(&opt);
     case CMD_HOST:
         return run_host(&opt);
+    case CMD_SELFTEST:
+        return run_selftest(&opt);
     default:
         return run_init(&opt);
     }

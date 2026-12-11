@@ -71,6 +71,10 @@ int wsession_api_resolve(const wmacho *macho, wsession_api *api)
         { "wxime_add_cell_dict", offsetof(wsession_api, add_cell_dict) },
         { "wxime_config_dict", offsetof(wsession_api, config_dict) },
         { "wxime_reset_user_id", offsetof(wsession_api, reset_user_id) },
+        { "wxime_reset_session", offsetof(wsession_api, reset_session) },
+        { "wxime_destroy_session", offsetof(wsession_api, destroy_session) },
+        { "wxime_session_set_bool_option",
+          offsetof(wsession_api, set_bool_option) },
     };
     size_t i;
 

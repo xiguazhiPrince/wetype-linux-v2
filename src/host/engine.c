@@ -440,6 +440,8 @@ int whost_reset(whost_engine *engine, uint64_t session)
     engine->active = entry;
     rc = wsession_reset(engine->macho, engine->api, entry->handle);
     engine->active = NULL;
+    wlog_verbose("phase=host reset rc=%d handle=0x%" PRIx64, rc,
+                 entry->handle);
     entry->preedit[0] = '\0';
     entry->preedit_len = 0;
     entry->candidate_count = 0;

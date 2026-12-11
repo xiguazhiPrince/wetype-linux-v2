@@ -1,6 +1,7 @@
 # 便捷入口；Python 侦察工具与 S02 C 宿主共用。
 PY ?= python3
 CC ?= gcc
+CXX ?= g++
 APP ?= /home/x/文档/wetype-core-3.0.2.689/WeType.app
 
 # 引擎镜像是用 macOS libc++ 16 编译的（[abi:v160006]），宿主自带的
@@ -13,6 +14,7 @@ WETYPE_RUNTIME_LIBS := -Wl,--no-as-needed -L$(LLVM16_LIBDIR) \
 	-Wl,-rpath,$(LLVM16_LIBDIR) -lc++ -lc++abi -lunwind -ldl
 
 WETYPE_CFLAGS ?= -std=c11 -Wall -Wextra -O2 -g
+WETYPE_CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2 -g
 WETYPE_CPPFLAGS ?= -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Isrc
 
 WETYPE_SRCS := \
@@ -33,6 +35,7 @@ WETYPE_SRCS := \
 	src/engine/required.c \
 	src/engine/session.c \
 	src/engine/type.c \
+	src/client/client.c \
 	src/host/engine.c \
 	src/host/protocol.c \
 	src/host/server.c \
@@ -43,11 +46,33 @@ WETYPE_SRCS := \
 WETYPE_OBJS := $(patsubst %.c,build/obj/%.o,$(WETYPE_SRCS))
 WETYPE_DEPS := $(WETYPE_OBJS:.o=.d)
 
-.PHONY: all check unit accept inspect clean wetype
+FCITX5_CFLAGS := $(shell pkg-config --cflags Fcitx5Core 2>/dev/null)
+FCITX5_LIBS := $(shell pkg-config --libs Fcitx5Core 2>/dev/null)
+
+.PHONY: all check unit accept inspect clean wetype fcitx5
 
 all: check
 
-wetype: build/wetype
+wetype: build/wetype build/fcitx5/wetype.so
+
+fcitx5: build/fcitx5/wetype.so
+
+build/fcitx5/wetype.so: src/fcitx5/addon.cpp src/fcitx5/engine.cpp \
+		src/fcitx5/engine.h src/client/client.h \
+		build/fcitx5/client.o data/wetype.conf
+	@mkdir -p $(dir $@)
+	@if [ -z "$(FCITX5_LIBS)" ]; then \
+		echo "错误：缺少 fcitx5 开发包（pkg-config Fcitx5Core）" >&2; \
+		exit 1; \
+	fi
+	$(CXX) $(WETYPE_CXXFLAGS) -std=c++20 -fPIC -shared -Isrc \
+		$(FCITX5_CFLAGS) \
+		-o $@ src/fcitx5/addon.cpp src/fcitx5/engine.cpp \
+		build/fcitx5/client.o $(FCITX5_LIBS)
+
+build/fcitx5/client.o: src/client/client.c src/client/client.h
+	@mkdir -p $(dir $@)
+	$(CC) $(WETYPE_CPPFLAGS) $(WETYPE_CFLAGS) -fPIC -c -o $@ $<
 
 build/wetype: $(WETYPE_OBJS)
 	@mkdir -p $(dir $@)
