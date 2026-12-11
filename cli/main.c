@@ -10,6 +10,7 @@
 #include "macho/macho.h"
 #include "shim/data.h"
 #include "shim/resolver.h"
+#include "store/store.h"
 
 #include <errno.h>
 #include <dlfcn.h>
@@ -84,6 +85,13 @@ static void print_usage(FILE *stream)
         "              [--engine-dir DIR]\n"
         "  wetype dicts --app <WeType.app> [--json] [--verbose]\n"
         "              [--engine-dir DIR]\n"
+        "  wetype phrase add <trigger> <text>\n"
+        "  wetype phrase list [--json]\n"
+        "  wetype phrase remove <trigger>\n"
+        "  wetype clip add [<text>]\n"
+        "  wetype clip list [--json] [--limit N]\n"
+        "  wetype clip get <index>\n"
+        "  wetype clip clear\n"
         "  wetype --help\n"
         "\n"
         "exit codes:\n"
@@ -1728,6 +1736,515 @@ static int run_host(const options *opt)
     _exit(rc);
 }
 
+/* ------------------------------------------------------------------ */
+/* phrase / clip（S09）                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *positional[4];
+    int count;
+    bool json;
+    bool help;
+    bool has_limit;
+    long limit;
+} simple_args;
+
+static bool parse_positive_long(const char *text, long *out)
+{
+    char *end = NULL;
+    long value;
+
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    value = strtol(text, &end, 10);
+    if (end == text || *end != '\0' || value < 1 || value > 1000000) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+static bool parse_integer(const char *text, long *out)
+{
+    char *end = NULL;
+    long value;
+
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (end == text || *end != '\0' || errno == ERANGE) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+/*
+ * phrase/clip 子命令的参数解析：动作在 argv[2]，这里处理其后的位置参数与
+ * --json/--limit/-- 选项。与主命令的 --app 解析器分开，避免要求 --app。
+ */
+static bool parse_simple_args(int argc, char **argv, simple_args *args)
+{
+    bool end_of_options = false;
+    int i;
+
+    memset(args, 0, sizeof(*args));
+    for (i = 3; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_of_options && strcmp(arg, "--") == 0) {
+            end_of_options = true;
+            continue;
+        }
+        if (!end_of_options && strcmp(arg, "--json") == 0) {
+            args->json = true;
+            continue;
+        }
+        if (!end_of_options
+            && (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)) {
+            args->help = true;
+            continue;
+        }
+        if (!end_of_options && strcmp(arg, "--limit") == 0) {
+            long value;
+
+            if (i + 1 >= argc || !parse_positive_long(argv[++i], &value)) {
+                wlog_error("phase=args key=--limit detail=\"需要一个正整数\"");
+                return false;
+            }
+            args->limit = value;
+            args->has_limit = true;
+            continue;
+        }
+        if (!end_of_options && strncmp(arg, "--limit=", 8) == 0) {
+            long value;
+
+            if (!parse_positive_long(arg + 8, &value)) {
+                wlog_error("phase=args key=--limit value=\"%s\""
+                           " detail=\"需要一个正整数\"", arg + 8);
+                return false;
+            }
+            args->limit = value;
+            args->has_limit = true;
+            continue;
+        }
+        if (!end_of_options && arg[0] == '-' && arg[1] != '\0') {
+            wlog_error("phase=args arg=\"%s\" detail=\"unknown option\"",
+                       arg);
+            return false;
+        }
+        if (args->count >= (int)(sizeof(args->positional)
+                                 / sizeof(args->positional[0]))) {
+            wlog_error("phase=args detail=\"参数过多\"");
+            return false;
+        }
+        args->positional[args->count++] = arg;
+    }
+    return true;
+}
+
+static int flush_stdout(void)
+{
+    if (fflush(stdout) != 0) {
+        int saved = errno;
+
+        wlog_error("phase=output fd=stdout errno=%d detail=\"%s\"", saved,
+                   strerror(saved));
+        return WERR_RESULT;
+    }
+    return WERR_OK;
+}
+
+static void print_phrase_help_error(void)
+{
+    fprintf(stderr,
+            "phrase: 用法\n"
+            "  wetype phrase add <trigger> <text>\n"
+            "  wetype phrase list [--json]\n"
+            "  wetype phrase remove <trigger>\n");
+}
+
+static int run_phrase(int argc, char **argv)
+{
+    const char *action = argc > 2 ? argv[2] : NULL;
+    simple_args args;
+    wstore store;
+    int rc;
+
+    if (action == NULL) {
+        print_phrase_help_error();
+        return WERR_USAGE;
+    }
+    if (strcmp(action, "--help") == 0 || strcmp(action, "-h") == 0) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    if (!parse_simple_args(argc, argv, &args)) {
+        print_phrase_help_error();
+        return WERR_USAGE;
+    }
+    if (args.help) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+
+    if (strcmp(action, "add") == 0) {
+        if (args.count != 2 || args.has_limit) {
+            print_phrase_help_error();
+            return WERR_USAGE;
+        }
+        rc = wstore_open(&store);
+        if (rc == WERR_OK) {
+            rc = wstore_phrase_add(&store, args.positional[0],
+                                   args.positional[1]);
+            wstore_close(&store);
+        }
+        if (rc == WERR_INPUT) {
+            fprintf(stderr, "phrase: trigger 必须是 1–16 字节可打印 ASCII，"
+                    "text 最长 %d 字节\n", WSTORE_PHRASE_TEXT_MAX);
+            return WERR_INPUT;
+        }
+        if (rc != WERR_OK) {
+            return rc;
+        }
+        if (args.json) {
+            fputs("{\"ok\":true,\"trigger\":", stdout);
+            json_string(stdout, args.positional[0]);
+            fputs(",\"text\":", stdout);
+            json_string(stdout, args.positional[1]);
+            fputs("}\n", stdout);
+        } else {
+            printf("added %s\n", args.positional[0]);
+        }
+        return flush_stdout();
+    }
+    if (strcmp(action, "list") == 0) {
+        size_t i;
+
+        if (args.count != 0 || args.has_limit) {
+            print_phrase_help_error();
+            return WERR_USAGE;
+        }
+        rc = wstore_open(&store);
+        if (rc != WERR_OK) {
+            return rc;
+        }
+        if (args.json) {
+            fputs("{\"ok\":true,\"phrases\":[", stdout);
+            for (i = 0; i < store.phrase_count; i++) {
+                if (i > 0) {
+                    fputc(',', stdout);
+                }
+                fputs("{\"trigger\":", stdout);
+                json_string(stdout, store.phrases[i].trigger);
+                fputs(",\"text\":", stdout);
+                json_string(stdout, store.phrases[i].text);
+                printf(",\"updated\":%lld}", store.phrases[i].updated);
+            }
+            fputs("]}\n", stdout);
+        } else {
+            for (i = 0; i < store.phrase_count; i++) {
+                printf("%s\t%s\n", store.phrases[i].trigger,
+                       store.phrases[i].text);
+            }
+        }
+        wstore_close(&store);
+        return flush_stdout();
+    }
+    if (strcmp(action, "remove") == 0) {
+        bool removed = false;
+
+        if (args.count != 1 || args.has_limit) {
+            print_phrase_help_error();
+            return WERR_USAGE;
+        }
+        rc = wstore_open(&store);
+        if (rc == WERR_OK) {
+            rc = wstore_phrase_remove(&store, args.positional[0], &removed);
+            wstore_close(&store);
+        }
+        if (rc == WERR_INPUT) {
+            fprintf(stderr, "phrase: trigger 必须是 1–16 字节可打印 ASCII\n");
+            return WERR_INPUT;
+        }
+        if (rc != WERR_OK) {
+            return rc;
+        }
+        if (args.json) {
+            printf("{\"ok\":true,\"removed\":%s}\n",
+                   removed ? "true" : "false");
+        } else {
+            printf("%s\n", removed ? "removed" : "not found");
+        }
+        return flush_stdout();
+    }
+
+    print_phrase_help_error();
+    return WERR_USAGE;
+}
+
+static void print_clip_help_error(void)
+{
+    fprintf(stderr,
+            "clip: 用法\n"
+            "  wetype clip add [<text>]\n"
+            "  wetype clip list [--json] [--limit N]\n"
+            "  wetype clip get <index>\n"
+            "  wetype clip clear\n");
+}
+
+/*
+ * 从 stdin 读取剪贴板文本：最多 WSTORE_CLIP_TEXT_MAX 字节（允许一个换行
+ * 结尾，CRLF 也剥掉）。超长时读完再报错，避免把上游管道写崩。
+ */
+static int read_stdin_clip(char **out_text)
+{
+    const size_t hard_limit = WSTORE_CLIP_TEXT_MAX + 3;
+    size_t capacity = 4096;
+    size_t length = 0;
+    char *buffer = malloc(capacity);
+
+    if (buffer == NULL) {
+        return WERR_RESULT;
+    }
+    for (;;) {
+        size_t got;
+
+        if (length == capacity) {
+            size_t next = capacity * 2;
+            char *grown;
+
+            if (next > hard_limit) {
+                next = hard_limit;
+            }
+            if (next == capacity) {
+                char drain[4096];
+
+                while (fread(drain, 1, sizeof(drain), stdin) > 0) {
+                }
+                free(buffer);
+                return WERR_INPUT;
+            }
+            grown = realloc(buffer, next);
+            if (grown == NULL) {
+                free(buffer);
+                return WERR_RESULT;
+            }
+            buffer = grown;
+            capacity = next;
+        }
+        got = fread(buffer + length, 1, capacity - length, stdin);
+        if (got == 0) {
+            break;
+        }
+        length += got;
+    }
+    if (ferror(stdin)) {
+        free(buffer);
+        return WERR_RESULT;
+    }
+    if (length > 0 && buffer[length - 1] == '\n') {
+        length--;
+        if (length > 0 && buffer[length - 1] == '\r') {
+            length--;
+        }
+    }
+    if (length > WSTORE_CLIP_TEXT_MAX
+        || memchr(buffer, '\0', length) != NULL) {
+        free(buffer);
+        return WERR_INPUT;
+    }
+    buffer[length] = '\0';
+    *out_text = buffer;
+    return WERR_OK;
+}
+
+static int run_clip(int argc, char **argv)
+{
+    const char *action = argc > 2 ? argv[2] : NULL;
+    simple_args args;
+    wstore store;
+    int rc;
+
+    if (action == NULL) {
+        print_clip_help_error();
+        return WERR_USAGE;
+    }
+    if (strcmp(action, "--help") == 0 || strcmp(action, "-h") == 0) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    if (!parse_simple_args(argc, argv, &args)) {
+        print_clip_help_error();
+        return WERR_USAGE;
+    }
+    if (args.help) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+
+    if (strcmp(action, "add") == 0) {
+        const char *text = NULL;
+        char *stdin_text = NULL;
+        char hash[WSTORE_HASH_HEX + 1];
+
+        if (args.count > 1 || args.has_limit) {
+            print_clip_help_error();
+            return WERR_USAGE;
+        }
+        if (args.count == 1) {
+            text = args.positional[0];
+            if (strlen(text) > WSTORE_CLIP_TEXT_MAX) {
+                fprintf(stderr, "clip: 文本超过 %d 字节，已丢弃\n",
+                        WSTORE_CLIP_TEXT_MAX);
+                return WERR_INPUT;
+            }
+        } else {
+            rc = read_stdin_clip(&stdin_text);
+            if (rc == WERR_INPUT) {
+                fprintf(stderr, "clip: 文本超过 %d 字节或含 NUL，已丢弃\n",
+                        WSTORE_CLIP_TEXT_MAX);
+                return WERR_INPUT;
+            }
+            if (rc != WERR_OK) {
+                return rc;
+            }
+            text = stdin_text;
+        }
+        rc = wstore_open(&store);
+        if (rc == WERR_OK) {
+            rc = wstore_clip_add(&store, text);
+            wstore_close(&store);
+        }
+        if (rc == WERR_INPUT) {
+            free(stdin_text);
+            fprintf(stderr, "clip: 文本超过 %d 字节，已丢弃\n",
+                    WSTORE_CLIP_TEXT_MAX);
+            return WERR_INPUT;
+        }
+        if (rc != WERR_OK) {
+            free(stdin_text);
+            return rc;
+        }
+        wstore_hash_hex16(text, hash);
+        if (args.json) {
+            fputs("{\"ok\":true,\"text\":", stdout);
+            json_string(stdout, text);
+            fputs(",\"hash\":", stdout);
+            json_string(stdout, hash);
+            fputs("}\n", stdout);
+        } else {
+            fputs("added\n", stdout);
+        }
+        free(stdin_text);
+        return flush_stdout();
+    }
+    if (strcmp(action, "list") == 0) {
+        size_t count;
+        size_t i;
+
+        if (args.count != 0) {
+            print_clip_help_error();
+            return WERR_USAGE;
+        }
+        rc = wstore_open(&store);
+        if (rc != WERR_OK) {
+            return rc;
+        }
+        count = store.clip_count;
+        if (args.has_limit && (size_t)args.limit < count) {
+            count = (size_t)args.limit;
+        }
+        if (args.json) {
+            fputs("{\"ok\":true,\"items\":[", stdout);
+            for (i = 0; i < count; i++) {
+                if (i > 0) {
+                    fputc(',', stdout);
+                }
+                printf("{\"index\":%zu,\"text\":", i + 1);
+                json_string(stdout, store.clips[i].text);
+                printf(",\"updated\":%lld}", store.clips[i].updated);
+            }
+            fputs("]}\n", stdout);
+        } else {
+            for (i = 0; i < count; i++) {
+                printf("%zu\t%s\n", i + 1, store.clips[i].text);
+            }
+        }
+        wstore_close(&store);
+        return flush_stdout();
+    }
+    if (strcmp(action, "get") == 0) {
+        long index;
+
+        if (args.count != 1 || args.has_limit) {
+            print_clip_help_error();
+            return WERR_USAGE;
+        }
+        if (!parse_integer(args.positional[0], &index)) {
+            fprintf(stderr, "clip: index 必须是整数\n");
+            return WERR_USAGE;
+        }
+        rc = wstore_open(&store);
+        if (rc != WERR_OK) {
+            return rc;
+        }
+        if (index < 1 || (size_t)index > store.clip_count) {
+            size_t total = store.clip_count;
+
+            wstore_close(&store);
+            fprintf(stderr, "clip: index %ld 超出范围（共 %zu 条）\n",
+                    index, total);
+            return WERR_INPUT;
+        }
+        if (args.json) {
+            fputs("{\"ok\":true,\"index\":", stdout);
+            printf("%ld,\"text\":", index);
+            json_string(stdout, store.clips[index - 1].text);
+            fputs("}\n", stdout);
+        } else {
+            size_t length = strlen(store.clips[index - 1].text);
+
+            if (fwrite(store.clips[index - 1].text, 1, length, stdout)
+                    != length
+                || fputc('\n', stdout) == EOF) {
+                wstore_close(&store);
+                return WERR_RESULT;
+            }
+        }
+        wstore_close(&store);
+        return flush_stdout();
+    }
+    if (strcmp(action, "clear") == 0) {
+        size_t cleared = 0;
+
+        if (args.count != 0 || args.has_limit) {
+            print_clip_help_error();
+            return WERR_USAGE;
+        }
+        rc = wstore_open(&store);
+        if (rc == WERR_OK) {
+            rc = wstore_clip_clear(&store, &cleared);
+            wstore_close(&store);
+        }
+        if (rc != WERR_OK) {
+            return rc;
+        }
+        if (args.json) {
+            printf("{\"ok\":true,\"cleared\":%zu}\n", cleared);
+        } else {
+            printf("cleared %zu\n", cleared);
+        }
+        return flush_stdout();
+    }
+
+    print_clip_help_error();
+    return WERR_USAGE;
+}
+
 int main(int argc, char **argv)
 {
     options opt;
@@ -1742,6 +2259,12 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(stdout);
         return WERR_OK;
+    }
+    if (strcmp(argv[1], "phrase") == 0) {
+        return run_phrase(argc, argv);
+    }
+    if (strcmp(argv[1], "clip") == 0) {
+        return run_clip(argc, argv);
     }
     if (strcmp(argv[1], "load") == 0) {
         command = CMD_LOAD;

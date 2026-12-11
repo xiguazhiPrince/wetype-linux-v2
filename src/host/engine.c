@@ -151,9 +151,15 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     engine->macho = macho;
     engine->api = api;
     engine->next_session_id = 1;
+    if (wstore_open(&engine->store) != WERR_OK) {
+        wlog_error("phase=host step=store detail=\"无法加载本地常用语/剪贴板\"");
+        free(engine);
+        return NULL;
+    }
 
     if (!wtype_default_engine_dir(engine_dir, sizeof(engine_dir))) {
         wlog_error("phase=host detail=\"无法确定引擎目录\"");
+        wstore_close(&engine->store);
         free(engine);
         return NULL;
     }
@@ -169,6 +175,7 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     rc = wengine_install_session_hook(macho);
     if (rc != WERR_OK) {
         wlog_error("phase=host step=session_hook rc=%d", rc);
+        wstore_close(&engine->store);
         free(engine);
         return NULL;
     }
@@ -179,6 +186,7 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     rc = wengine_initialize(macho, engine_dir, &init);
     if (rc != WERR_OK) {
         wlog_error("phase=host step=initialize rc=%d", rc);
+        wstore_close(&engine->store);
         free(engine);
         return NULL;
     }
@@ -189,12 +197,14 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     rc = wengine_apply_patches(macho);
     if (rc != WERR_OK) {
         wlog_error("phase=host step=patch rc=%d", rc);
+        wstore_close(&engine->store);
         free(engine);
         return NULL;
     }
     rc = wtype_patch_log_appender();
     if (rc != WERR_OK) {
         wlog_error("phase=host step=log_appender rc=%d", rc);
+        wstore_close(&engine->store);
         free(engine);
         return NULL;
     }
@@ -203,12 +213,14 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
 
     if (!wtype_locate_dict_dir(app, NULL, dict_dir, sizeof(dict_dir))) {
         wlog_error("phase=host detail=\"找不到 imeData.bundle\"");
+        wstore_close(&engine->store);
         free(engine);
         return NULL;
     }
     rc = wtype_load_dicts(macho, api, dict_dir, user_dict, false);
     if (rc != WERR_OK) {
         wlog_error("phase=host step=dicts rc=%d", rc);
+        wstore_close(&engine->store);
         free(engine);
         return NULL;
     }
@@ -245,6 +257,7 @@ void whost_engine_free(whost_engine *engine)
     if (engine == NULL) {
         return;
     }
+    wstore_close(&engine->store);
     free(engine);
 }
 
@@ -339,6 +352,38 @@ void whost_session_close(whost_engine *engine, uint64_t session)
     }
 }
 
+/*
+ * S09：预编辑串（大小写不敏感）恰好等于某条常用语的 trigger 时，把该短语
+ * 插到候选列表最前面；其余候选依次后移，超出上限时丢弃最后一项。
+ */
+static void inject_phrase_candidate(whost_engine *engine, whost_session *entry)
+{
+    const wstore_phrase *phrase;
+    size_t length;
+
+    if (engine == NULL || entry == NULL || entry->preedit[0] == '\0') {
+        return;
+    }
+    phrase = wstore_phrase_lookup_case(&engine->store, entry->preedit);
+    if (phrase == NULL) {
+        return;
+    }
+    if (entry->candidate_count >= WHOST_MAX_CANDIDATES) {
+        entry->candidate_count = WHOST_MAX_CANDIDATES - 1;
+    }
+    memmove(&entry->candidates[1], &entry->candidates[0],
+            entry->candidate_count * sizeof(entry->candidates[0]));
+    memset(&entry->candidates[0], 0, sizeof(entry->candidates[0]));
+    length = strlen(phrase->text);
+    if (length >= sizeof(entry->candidates[0].text)) {
+        length = sizeof(entry->candidates[0].text) - 1;
+    }
+    memcpy(entry->candidates[0].text, phrase->text, length);
+    entry->candidates[0].text[length] = '\0';
+    entry->candidates[0].from_phrase = true;
+    entry->candidate_count++;
+}
+
 int whost_key(whost_engine *engine, uint64_t session, char key)
 {
     whost_session *entry = whost_session_by_id(engine, session);
@@ -371,6 +416,7 @@ int whost_key(whost_engine *engine, uint64_t session, char key)
         entry->preedit[entry->preedit_len++] = key;
         entry->preedit[entry->preedit_len] = '\0';
     }
+    inject_phrase_candidate(engine, entry);
     return WERR_OK;
 }
 
@@ -381,6 +427,7 @@ int whost_select(whost_engine *engine, uint64_t session, int index,
     const char *chosen_text = NULL;
     const char *chosen_id = NULL;
     uint32_t chosen_id_len = 0;
+    bool chosen_from_phrase = false;
     int rc;
 
     if (entry == NULL || entry->handle == 0) {
@@ -394,6 +441,7 @@ int whost_select(whost_engine *engine, uint64_t session, int index,
                 chosen_text = entry->candidates[i].text;
                 chosen_id = entry->candidates[i].id;
                 chosen_id_len = entry->candidates[i].id_len;
+                chosen_from_phrase = entry->candidates[i].from_phrase;
                 break;
             }
         }
@@ -407,9 +455,31 @@ int whost_select(whost_engine *engine, uint64_t session, int index,
         chosen_text = entry->candidates[index - 1].text;
         chosen_id = entry->candidates[index - 1].id;
         chosen_id_len = entry->candidates[index - 1].id_len;
+        chosen_from_phrase = entry->candidates[index - 1].from_phrase;
     }
     entry->committed = false;
     entry->committed_text[0] = '\0';
+    if (chosen_from_phrase) {
+        int reset_rc;
+
+        /*
+         * 常用语不是引擎候选：直接上屏短语文本，同时把引擎会话复位，
+         * 避免预编辑串留在引擎里影响后续按键。
+         */
+        snprintf(entry->committed_text, sizeof(entry->committed_text), "%s",
+                 chosen_text);
+        engine->active = entry;
+        reset_rc = wsession_reset(engine->macho, engine->api, entry->handle);
+        engine->active = NULL;
+        if (reset_rc != WERR_OK) {
+            wlog_warn("phase=host step=phrase_reset rc=%d", reset_rc);
+        }
+        entry->committed = true;
+        entry->preedit[0] = '\0';
+        entry->preedit_len = 0;
+        entry->candidate_count = 0;
+        return WERR_OK;
+    }
     engine->active = entry;
     rc = wsession_select(engine->macho, engine->api, entry->handle,
                          chosen_text, (uint32_t)strlen(chosen_text),

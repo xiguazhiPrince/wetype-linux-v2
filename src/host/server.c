@@ -15,9 +15,12 @@
 #include <unistd.h>
 
 #define WHOST_MAX_CLIENTS 16
-#define WHOST_CLIENT_BUFFER 65536
+/*
+ * 单行请求上限。clip_add 的文本最长 65536 字节，JSON 转义最坏情况下
+ * 每个字节变成 6 字节，这里留足余量。
+ */
+#define WHOST_CLIENT_BUFFER (512u * 1024u)
 #define WHOST_CLIENT_SESSIONS 8
-#define WHOST_RESPONSE_CAP 16384
 
 typedef struct {
     int fd;
@@ -128,133 +131,148 @@ static int write_all(int fd, const char *data, size_t length)
     return 0;
 }
 
-static int append_text(char *buffer, size_t cap, size_t *used,
-                       const char *text)
+static void write_error(FILE *out, const char *op, const char *error)
 {
-    int written = snprintf(buffer + *used, cap - *used, "%s", text);
-
-    if (written < 0 || (size_t)written >= cap - *used) {
-        return -1;
-    }
-    *used += (size_t)written;
-    return 0;
+    fputs("{\"ok\":false,\"op\":", out);
+    whost_json_write_string(out, op != NULL ? op : "?");
+    fputs(",\"error\":", out);
+    whost_json_write_string(out, error);
+    fputs("}\n", out);
 }
 
-static int append_candidates(char *buffer, size_t cap, size_t *used,
-                             whost_session *session)
+static void write_ok(FILE *out, const char *op)
+{
+    fputs("{\"ok\":true,\"op\":", out);
+    whost_json_write_string(out, op);
+    fputs("}\n", out);
+}
+
+static void write_phrases(FILE *out, const whost_engine *engine)
 {
     size_t i;
 
-    if (append_text(buffer, cap, used, "[") != 0) {
-        return -1;
-    }
-    for (i = 0; i < session->candidate_count; i++) {
-        char escaped[WHOST_TEXT_CAP * 2];
+    fputs("{\"ok\":true,\"op\":\"phrase_list\",\"phrases\":[", out);
+    for (i = 0; i < engine->store.phrase_count; i++) {
+        const wstore_phrase *entry = &engine->store.phrases[i];
 
-        whost_json_escape(session->candidates[i].text, escaped,
-                          sizeof(escaped));
-        if (i > 0 && append_text(buffer, cap, used, ",") != 0) {
-            return -1;
+        if (i > 0) {
+            fputc(',', out);
         }
-        if (snprintf(buffer + *used, cap - *used,
-                     "{\"index\":%zu,\"text\":\"%s\"}", i + 1,
-                     escaped) < 0) {
-            return -1;
-        }
-        *used += strlen(buffer + *used);
+        fputs("{\"trigger\":", out);
+        whost_json_write_string(out, entry->trigger);
+        fputs(",\"text\":", out);
+        whost_json_write_string(out, entry->text);
+        fprintf(out, ",\"updated\":%lld}", entry->updated);
     }
-    return append_text(buffer, cap, used, "]");
+    fputs("]}\n", out);
 }
 
+static void write_clips(FILE *out, const whost_engine *engine, size_t count)
+{
+    size_t i;
+
+    fputs("{\"ok\":true,\"op\":\"clip_list\",\"items\":[", out);
+    for (i = 0; i < count; i++) {
+        const wstore_clip *entry = &engine->store.clips[i];
+
+        if (i > 0) {
+            fputc(',', out);
+        }
+        fprintf(out, "{\"index\":%zu,\"text\":", i + 1);
+        whost_json_write_string(out, entry->text);
+        fprintf(out, ",\"updated\":%lld}", entry->updated);
+    }
+    fputs("]}\n", out);
+}
+
+/*
+ * 处理一行请求，把完整响应写进 open_memstream 分配的内存。
+ * 返回的 *out_data 由调用方 free；分配失败时 *out_data 为 NULL。
+ */
 static void dispatch(whost_engine *engine, whost_client *client,
-                     const char *line, char *response, size_t cap,
-                     size_t *response_len)
+                     const char *line, char **out_data, size_t *out_length)
 {
     whost_request request;
-    size_t used = 0;
-    char escaped[WHOST_TEXT_CAP * 2];
+    FILE *out;
 
-    *response_len = 0;
+    *out_data = NULL;
+    *out_length = 0;
+    out = open_memstream(out_data, out_length);
+    if (out == NULL) {
+        return;
+    }
     if (whost_parse_request(line, &request) != 0) {
-        snprintf(response, cap,
-                 "{\"ok\":false,\"op\":\"?\",\"error\":\"bad json\"}\n");
-        *response_len = strlen(response);
+        write_error(out, "?", "bad json");
+        fclose(out);
+        return;
+    }
+    if (request.too_large) {
+        write_error(out, request.op, "field too long");
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "ping") == 0) {
-        snprintf(response, cap,
-                 "{\"ok\":true,\"op\":\"ping\",\"engine\":\"%s\","
-                 "\"sessions\":%zu}\n",
-                 whost_engine_version(engine),
-                 whost_engine_session_count(engine));
-        *response_len = strlen(response);
+        fputs("{\"ok\":true,\"op\":\"ping\",\"engine\":", out);
+        whost_json_write_string(out, whost_engine_version(engine));
+        fprintf(out, ",\"sessions\":%zu}\n",
+                whost_engine_session_count(engine));
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "open") == 0) {
         uint64_t session = whost_session_open(engine);
 
         if (session == 0) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"open\",\"error\":\"open"
-                     " failed\"}\n");
+            write_error(out, "open", "open failed");
         } else {
             client_add_session(client, session);
-            snprintf(response, cap,
-                     "{\"ok\":true,\"op\":\"open\",\"session\":%llu}\n",
-                     (unsigned long long)session);
+            fprintf(out, "{\"ok\":true,\"op\":\"open\",\"session\":%llu}\n",
+                    (unsigned long long)session);
         }
-        *response_len = strlen(response);
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "key") == 0) {
         whost_session *session;
+        size_t i;
 
         if (!request.has_session
             || (session = whost_session_by_id(engine,
                                               request.session)) == NULL) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"key\",\"error\":\"bad"
-                     " session\"}\n");
-            *response_len = strlen(response);
+            write_error(out, "key", "bad session");
+            fclose(out);
             return;
         }
         if (!request.has_key || request.key[1] != '\0'
             || (unsigned char)request.key[0] < 0x20
             || (unsigned char)request.key[0] > 0x7e) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"key\",\"error\":\"bad key\"}\n");
-            *response_len = strlen(response);
+            write_error(out, "key", "bad key");
+            fclose(out);
             return;
         }
-        if (whost_key(engine, request.session, request.key[0])
-            != WERR_OK) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"key\",\"error\":\"key"
-                     " failed\"}\n");
-            *response_len = strlen(response);
+        if (whost_key(engine, request.session, request.key[0]) != WERR_OK) {
+            write_error(out, "key", "key failed");
+            fclose(out);
             return;
         }
-        snprintf(response, cap,
-                 "{\"ok\":true,\"op\":\"key\",\"session\":%llu,"
-                 "\"preedit\":\"",
-                 (unsigned long long)request.session);
-        used = strlen(response);
-        whost_json_escape(session->preedit, escaped, sizeof(escaped));
-        if (append_text(response, cap, &used, escaped) != 0
-            || append_text(response, cap, &used, "\",\"candidates\":")
-                   != 0
-            || append_candidates(response, cap, &used, session) != 0) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"key\",\"error\":\"too"
-                     " many candidates\"}\n");
-            *response_len = strlen(response);
-            return;
+        fprintf(out, "{\"ok\":true,\"op\":\"key\",\"session\":%llu,"
+                     "\"preedit\":",
+                (unsigned long long)request.session);
+        whost_json_write_string(out, session->preedit);
+        fputs(",\"candidates\":[", out);
+        for (i = 0; i < session->candidate_count; i++) {
+            if (i > 0) {
+                fputc(',', out);
+            }
+            fprintf(out, "{\"index\":%zu,\"text\":", i + 1);
+            whost_json_write_string(out, session->candidates[i].text);
+            if (session->candidates[i].from_phrase) {
+                fputs(",\"source\":\"phrase\"", out);
+            }
+            fputc('}', out);
         }
-        if (append_text(response, cap, &used, "}\n") != 0) {
-            *response_len = 0;
-            return;
-        }
-        *response_len = used;
+        fputs("]}\n", out);
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "select") == 0) {
@@ -264,49 +282,40 @@ static void dispatch(whost_engine *engine, whost_client *client,
         if (!request.has_session
             || (session = whost_session_by_id(engine,
                                               request.session)) == NULL) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"select\",\"error\":\"bad"
-                     " session\"}\n");
-            *response_len = strlen(response);
+            write_error(out, "select", "bad session");
+            fclose(out);
             return;
         }
         if (!request.has_index && !request.has_text) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"select\",\"error\":\"bad"
-                     " index\"}\n");
-            *response_len = strlen(response);
+            write_error(out, "select", "bad index");
+            fclose(out);
             return;
         }
         rc = whost_select(engine, request.session,
                           (int)(request.has_index ? request.index : 0),
                           request.has_text ? request.text : NULL);
         if (rc != WERR_OK) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"select\",\"error\":\"select"
-                     " failed\"}\n");
-            *response_len = strlen(response);
+            write_error(out, "select", "select failed");
+            fclose(out);
             return;
         }
-        whost_json_escape(session->committed_text, escaped,
-                          sizeof(escaped));
-        snprintf(response, cap,
-                 "{\"ok\":true,\"op\":\"select\",\"session\":%llu,"
-                 "\"committed\":\"%s\"}\n",
-                 (unsigned long long)request.session, escaped);
-        *response_len = strlen(response);
+        fprintf(out, "{\"ok\":true,\"op\":\"select\",\"session\":%llu,"
+                     "\"committed\":",
+                (unsigned long long)request.session);
+        whost_json_write_string(out, session->committed_text);
+        fputs("}\n", out);
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "reset") == 0) {
-        if (whost_reset(engine, request.session) != WERR_OK) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"reset\",\"error\":\"bad"
-                     " session\"}\n");
+        if (!request.has_session
+            || whost_reset(engine, request.session) != WERR_OK) {
+            write_error(out, "reset", "bad session");
         } else {
-            snprintf(response, cap,
-                     "{\"ok\":true,\"op\":\"reset\",\"session\":%llu}\n",
-                     (unsigned long long)request.session);
+            fprintf(out, "{\"ok\":true,\"op\":\"reset\",\"session\":%llu}\n",
+                    (unsigned long long)request.session);
         }
-        *response_len = strlen(response);
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "set_option") == 0) {
@@ -315,16 +324,13 @@ static void dispatch(whost_engine *engine, whost_client *client,
             || whost_set_option(engine, request.session,
                                 (int)request.key_int,
                                 request.value != 0) != WERR_OK) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"set_option\",\"error\":\"bad"
-                     " option\"}\n");
+            write_error(out, "set_option", "bad option");
         } else {
-            snprintf(response, cap,
-                     "{\"ok\":true,\"op\":\"set_option\","
-                     "\"session\":%llu}\n",
-                     (unsigned long long)request.session);
+            fprintf(out, "{\"ok\":true,\"op\":\"set_option\","
+                         "\"session\":%llu}\n",
+                    (unsigned long long)request.session);
         }
-        *response_len = strlen(response);
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "close") == 0) {
@@ -332,39 +338,140 @@ static void dispatch(whost_engine *engine, whost_client *client,
                                                      request.session);
 
         if (session == NULL) {
-            snprintf(response, cap,
-                     "{\"ok\":false,\"op\":\"close\",\"error\":\"bad"
-                     " session\"}\n");
+            write_error(out, "close", "bad session");
         } else {
             whost_session_close(engine, request.session);
             client_remove_session(client, request.session);
-            snprintf(response, cap,
-                     "{\"ok\":true,\"op\":\"close\",\"session\":%llu}\n",
-                     (unsigned long long)request.session);
+            fprintf(out, "{\"ok\":true,\"op\":\"close\",\"session\":%llu}\n",
+                    (unsigned long long)request.session);
         }
-        *response_len = strlen(response);
+        fclose(out);
         return;
     }
     if (strcmp(request.op, "shutdown") == 0) {
-        snprintf(response, cap,
-                 "{\"ok\":true,\"op\":\"shutdown\"}\n");
-        *response_len = strlen(response);
+        write_ok(out, "shutdown");
         g_stop = 1;
+        fclose(out);
         return;
     }
-    snprintf(response, cap,
-             "{\"ok\":false,\"op\":\"%s\",\"error\":\"unknown op\"}\n",
-             request.op);
-    *response_len = strlen(response);
+    if (strcmp(request.op, "phrase_add") == 0) {
+        int rc;
+
+        if (!request.has_trigger || !request.has_text) {
+            write_error(out, "phrase_add", "missing trigger or text");
+        } else {
+            rc = wstore_phrase_add(&engine->store, request.trigger,
+                                   request.text);
+            if (rc == WERR_INPUT) {
+                write_error(out, "phrase_add", "invalid trigger or text");
+            } else if (rc != WERR_OK) {
+                write_error(out, "phrase_add", "store write failed");
+            } else {
+                write_ok(out, "phrase_add");
+            }
+        }
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "phrase_list") == 0) {
+        write_phrases(out, engine);
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "phrase_remove") == 0) {
+        bool removed = false;
+        int rc;
+
+        if (!request.has_trigger) {
+            write_error(out, "phrase_remove", "missing trigger");
+        } else {
+            rc = wstore_phrase_remove(&engine->store, request.trigger,
+                                      &removed);
+            if (rc == WERR_INPUT) {
+                write_error(out, "phrase_remove", "invalid trigger");
+            } else if (rc != WERR_OK) {
+                write_error(out, "phrase_remove", "store write failed");
+            } else {
+                fprintf(out, "{\"ok\":true,\"op\":\"phrase_remove\","
+                             "\"removed\":%s}\n",
+                        removed ? "true" : "false");
+            }
+        }
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "clip_add") == 0) {
+        int rc;
+
+        if (!request.has_text) {
+            write_error(out, "clip_add", "missing text");
+        } else {
+            rc = wstore_clip_add(&engine->store, request.text);
+            if (rc == WERR_INPUT) {
+                write_error(out, "clip_add", "text too long");
+            } else if (rc != WERR_OK) {
+                write_error(out, "clip_add", "store write failed");
+            } else {
+                write_ok(out, "clip_add");
+            }
+        }
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "clip_list") == 0) {
+        size_t count = engine->store.clip_count;
+
+        if (request.has_limit) {
+            if (request.limit < 1) {
+                write_error(out, "clip_list", "bad limit");
+                fclose(out);
+                return;
+            }
+            if ((unsigned long)request.limit < count) {
+                count = (size_t)request.limit;
+            }
+        }
+        write_clips(out, engine, count);
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "clip_get") == 0) {
+        if (!request.has_index || request.index < 1
+            || (size_t)request.index > engine->store.clip_count) {
+            write_error(out, "clip_get", "bad index");
+        } else {
+            const wstore_clip *entry =
+                &engine->store.clips[(size_t)request.index - 1];
+
+            fprintf(out, "{\"ok\":true,\"op\":\"clip_get\",\"index\":%ld,"
+                         "\"text\":", request.index);
+            whost_json_write_string(out, entry->text);
+            fprintf(out, ",\"updated\":%lld}\n", entry->updated);
+        }
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "clip_clear") == 0) {
+        size_t cleared = 0;
+
+        if (wstore_clip_clear(&engine->store, &cleared) != WERR_OK) {
+            write_error(out, "clip_clear", "store write failed");
+        } else {
+            write_ok(out, "clip_clear");
+        }
+        fclose(out);
+        return;
+    }
+    write_error(out, request.op, "unknown op");
+    fclose(out);
 }
 
 static void client_handle_lines(whost_engine *engine, whost_client *client)
 {
-    char response[WHOST_RESPONSE_CAP];
-
     for (;;) {
         char *newline = memchr(client->buffer, '\n', client->length);
         size_t line_len;
+        char *response = NULL;
         size_t response_len = 0;
 
         if (newline == NULL) {
@@ -375,12 +482,16 @@ static void client_handle_lines(whost_engine *engine, whost_client *client)
         if (line_len > 0 && client->buffer[line_len - 1] == '\r') {
             client->buffer[line_len - 1] = '\0';
         }
-        dispatch(engine, client, client->buffer, response, sizeof(response),
-                 &response_len);
-        if (response_len > 0
-            && write_all(client->fd, response, response_len) != 0) {
+        dispatch(engine, client, client->buffer, &response, &response_len);
+        if (response == NULL) {
             return;
         }
+        if (response_len > 0
+            && write_all(client->fd, response, response_len) != 0) {
+            free(response);
+            return;
+        }
+        free(response);
         memmove(client->buffer, newline + 1,
                 client->length - line_len - 1);
         client->length -= line_len + 1;
@@ -397,7 +508,7 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
     char escaped_path[8192];
     struct sockaddr_un address;
     struct pollfd fds[WHOST_MAX_CLIENTS + 1];
-    whost_client clients[WHOST_MAX_CLIENTS];
+    whost_client *clients = NULL;
     int listen_fd = -1;
     size_t client_count = 0;
     int rc = WERR_OK;
@@ -454,13 +565,24 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
         return WERR_INPUT;
     }
 
+    /*
+     * 16 个连接 × 512 KiB 请求缓冲，放在堆上而不是主线程栈上。
+     */
+    clients = calloc(WHOST_MAX_CLIENTS, sizeof(*clients));
+    if (clients == NULL) {
+        wlog_error("phase=host step=clients errno=%d", errno);
+        close(listen_fd);
+        unlink(path);
+        whost_engine_free(engine);
+        return WERR_INPUT;
+    }
+
     memset(&action, 0, sizeof(action));
     action.sa_handler = host_signal_handler;
     sigemptyset(&action.sa_mask);
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGINT, &action, NULL);
 
-    memset(clients, 0, sizeof(clients));
     {
         size_t i;
 
@@ -522,6 +644,18 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
             if (!(fds[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) {
                 continue;
             }
+            if (client->length + 1 >= sizeof(client->buffer)) {
+                static const char too_large[] =
+                    "{\"ok\":false,\"op\":\"?\",\"error\":\"request too"
+                    " large\"}\n";
+
+                (void)write_all(client->fd, too_large,
+                                sizeof(too_large) - 1);
+                client_close_sessions(engine, client);
+                close(client->fd);
+                client->fd = -1;
+                continue;
+            }
             bytes = read(client->fd, client->buffer + client->length,
                          sizeof(client->buffer) - client->length - 1);
             if (bytes <= 0) {
@@ -562,6 +696,7 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
     }
     close(listen_fd);
     unlink(path);
+    free(clients);
     whost_engine_free(engine);
     wlog_info("phase=host stopped rc=%d", rc);
     return rc;

@@ -20,6 +20,8 @@ WETYPE_CPPFLAGS ?= -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Isrc
 WETYPE_SRCS := \
 	src/common/log.c \
 	src/common/util.c \
+	src/store/sha256.c \
+	src/store/store.c \
 	src/macho/fat.c \
 	src/macho/loadcmd.c \
 	src/macho/symtab.c \

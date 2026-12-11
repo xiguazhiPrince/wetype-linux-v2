@@ -7,17 +7,21 @@
 
 #include "engine/session.h"
 #include "macho/macho.h"
+#include "store/store.h"
 
 #define WHOST_MAX_CANDIDATES 32
-#define WHOST_TEXT_CAP 256
+#define WHOST_TEXT_CAP 256        /* 预编辑串上限 */
+/* 候选/上屏文本上限（常用语最长 4096 字节，再留 NUL） */
+#define WHOST_CANDIDATE_CAP (WSTORE_PHRASE_TEXT_MAX + 1)
 #define WHOST_MAX_SESSIONS 32
 
 typedef struct whost_engine whost_engine;
 
 typedef struct {
-    char text[WHOST_TEXT_CAP];
+    char text[WHOST_CANDIDATE_CAP];
     char id[128];
     uint32_t id_len;
+    bool from_phrase;
 } whost_candidate;
 
 typedef struct {
@@ -27,13 +31,14 @@ typedef struct {
     whost_candidate candidates[WHOST_MAX_CANDIDATES];
     size_t candidate_count;
     bool committed;
-    char committed_text[WHOST_TEXT_CAP];
+    char committed_text[WHOST_CANDIDATE_CAP];
 } whost_session;
 
 struct whost_engine {
     const wmacho *macho;
     const wsession_api *api;
     char version[64];
+    wstore store;
     whost_session sessions[WHOST_MAX_SESSIONS];
     size_t session_count;
     uint64_t next_session_id;
