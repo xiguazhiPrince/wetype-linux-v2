@@ -533,6 +533,19 @@ if IBus is not None:
             self._update_display()
             return True
 
+        def _commit_raw(self):
+            """回车：把当前拼音字母原样上屏，不选任何候选。"""
+            raw = self._preedit
+            self._reset_host()
+            self._preedit = ""
+            self._candidates = []
+            self._cursor = 0
+            self._caret = 0
+            self._clear_display()
+            if raw:
+                self.commit_text(IBus.Text.new_from_string(raw))
+            return True
+
         def _move_selection(self, delta):
             """左右键：在同一页/跨页移动高亮候选。"""
             if not self._candidates:
@@ -619,6 +632,12 @@ if IBus is not None:
                 self._cursor = 0
                 self._clear_display()
                 return True
+
+            # 回车：不选候选，直接把输入的字母原样上屏（微信输入法的行为）。
+            if keyval in (IBus.KEY_Return, IBus.KEY_KP_Enter):
+                if not self._preedit and not self._candidates:
+                    return False  # 没在组合：正常回车换行
+                return self._commit_raw()
 
             if keyval == IBus.KEY_BackSpace:
                 if not self._preedit and not self._candidates:
