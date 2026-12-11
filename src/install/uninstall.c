@@ -295,8 +295,18 @@ int wuninstall_run(const wuninstall_options *options)
         remove_one(&state, state.registry_path);
     }
 
-    /* 2. fcitx5 插件、environment.d、systemd unit 与 enable 软链。 */
+    /* 2. IBus 引擎、fcitx5 插件、environment.d、systemd unit 与 enable 软链。 */
+    {
+        char engine[WINSTALL_PATH_CAP];
+
+        if (wi_join_path(engine, sizeof(engine), state.prefix,
+                         "lib/wetype/ibus-engine-wetype")) {
+            remove_one(&state, engine);
+        }
+    }
     if (have_paths) {
+        remove_one(&state, paths.ibus_component);
+        remove_one(&state, paths.ibus_env_file);
         remove_one(&state, paths.plugin_so);
         remove_one(&state, paths.plugin_conf);
         remove_one(&state, paths.env_file);
@@ -316,9 +326,17 @@ int wuninstall_run(const wuninstall_options *options)
         if (wi_join_path(directory, sizeof(directory), state.prefix, "bin")) {
             remove_empty_dir(&state, directory);
         }
+        if (wi_join_path(directory, sizeof(directory), state.prefix,
+                         "lib/wetype")) {
+            remove_empty_dir(&state, directory);
+        }
+        if (wi_join_path(directory, sizeof(directory), state.prefix, "lib")) {
+            remove_empty_dir(&state, directory);
+        }
         if (have_paths) {
             remove_empty_dir(&state, paths.lib_dir);
             remove_empty_dir(&state, paths.addon_dir);
+            remove_empty_dir(&state, paths.ibus_component_dir);
             remove_empty_dir(&state, paths.env_dir);
             remove_empty_dir(&state, paths.unit_dir);
         }

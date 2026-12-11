@@ -63,6 +63,19 @@ typedef struct {
     bool autostart_expected;
     char unit_file[WINSTALL_PATH_CAP];
     bool unit_exists;
+    char ibus_engine[WINSTALL_PATH_CAP];
+    bool ibus_engine_exists;
+    bool ibus_engine_executable;
+    char ibus_component[WINSTALL_PATH_CAP];
+    bool ibus_component_exists;
+    bool ibus_component_valid;
+    char ibus_env_file[WINSTALL_PATH_CAP];
+    bool ibus_env_exists;
+    bool ibus_env_covers;
+    char ibus_command[WINSTALL_PATH_CAP];
+    bool ibus_command_found;
+    char ibus_detail[WINSTALL_ERROR_CAP];
+    bool ibus_ok;
     doctor_message errors[WDOCTOR_MAX_MESSAGES];
     size_t error_count;
     doctor_message warnings[WDOCTOR_MAX_MESSAGES];
@@ -174,6 +187,82 @@ static void json_write_dicts(FILE *stream, const wdict_report *report)
     fputc('}', stream);
 }
 
+/* 组件 XML 是否描述了 wetype 引擎，且 <exec> 已渲染成真实路径。 */
+static bool ibus_component_valid(const char *content)
+{
+    const char *cursor;
+    const char *exec = NULL;
+    const char *end;
+    char text[WINSTALL_PATH_CAP * 2];
+    size_t length;
+
+    if (content == NULL || strstr(content, "<name>wetype</name>") == NULL) {
+        return false;
+    }
+    cursor = content;
+    while ((cursor = strstr(cursor, "<exec>")) != NULL) {
+        exec = cursor;
+        cursor += strlen("<exec>");
+    }
+    if (exec == NULL) {
+        return false;
+    }
+    exec += strlen("<exec>");
+    end = strstr(exec, "</exec>");
+    if (end == NULL) {
+        return false;
+    }
+    length = (size_t)(end - exec);
+    if (length >= sizeof(text)) {
+        return false;
+    }
+    memcpy(text, exec, length);
+    text[length] = '\0';
+    return strstr(text, "ibus-engine-wetype") != NULL
+           && strstr(text, "@WETYPE_IBUS_ENGINE@") == NULL;
+}
+
+/* 在 PATH 里找可执行文件（IBus 只关心命令是否存在，不执行它）。 */
+static bool find_in_path(const char *name, char *out, size_t cap)
+{
+    const char *path = getenv("PATH");
+    const char *p;
+
+    if (out != NULL && cap > 0) {
+        out[0] = '\0';
+    }
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    if (path == NULL || path[0] == '\0') {
+        path = "/usr/local/bin:/usr/bin:/bin";
+    }
+    p = path;
+    for (;;) {
+        const char *end = strchr(p, ':');
+        size_t length = end != NULL ? (size_t)(end - p) : strlen(p);
+        char candidate[WINSTALL_PATH_CAP];
+
+        if (length == 0) {
+            snprintf(candidate, sizeof(candidate), "./%s", name);
+        } else if (length + strlen(name) + 2 < sizeof(candidate)) {
+            snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)length,
+                     p, name);
+        } else {
+            candidate[0] = '\0';
+        }
+        if (candidate[0] != '\0' && wi_is_executable(candidate)) {
+            snprintf(out, cap, "%s", candidate);
+            return true;
+        }
+        if (end == NULL) {
+            break;
+        }
+        p = end + 1;
+    }
+    return false;
+}
+
 static void print_doctor_json(const doctor_state *state)
 {
     fputs("{\"ok\":", stdout);
@@ -246,6 +335,29 @@ static void print_doctor_json(const doctor_state *state)
     fputs(",\"unit\":", stdout);
     wi_json_write_string(stdout, state->unit_file);
     printf(",\"present\":%s}", state->unit_exists ? "true" : "false");
+    fputs(",\"ibus\":{\"ok\":", stdout);
+    fputs(state->ibus_ok ? "true" : "false", stdout);
+    fputs(",\"engine\":", stdout);
+    wi_json_write_string(stdout, state->ibus_engine);
+    printf(",\"engine_exists\":%s,\"engine_executable\":%s",
+           state->ibus_engine_exists ? "true" : "false",
+           state->ibus_engine_executable ? "true" : "false");
+    fputs(",\"component\":", stdout);
+    wi_json_write_string(stdout, state->ibus_component);
+    printf(",\"component_exists\":%s,\"component_valid\":%s",
+           state->ibus_component_exists ? "true" : "false",
+           state->ibus_component_valid ? "true" : "false");
+    fputs(",\"environment_file\":", stdout);
+    wi_json_write_string(stdout, state->ibus_env_file);
+    printf(",\"environment_file_exists\":%s,\"environment_covered\":%s",
+           state->ibus_env_exists ? "true" : "false",
+           state->ibus_env_covers ? "true" : "false");
+    fputs(",\"command\":", stdout);
+    wi_json_write_string(stdout, state->ibus_command);
+    printf(",\"command_found\":%s,\"detail\":",
+           state->ibus_command_found ? "true" : "false");
+    wi_json_write_string(stdout, state->ibus_detail);
+    fputc('}', stdout);
     fputs(",\"errors\":", stdout);
     json_write_messages(stdout, state->errors, state->error_count);
     fputs(",\"warnings\":", stdout);
@@ -274,6 +386,8 @@ static void print_doctor_human(const doctor_state *state)
            state->search_detail);
     printf("socket   %-4s %s\n",
            state->socket_connected ? "ok" : "warn", state->socket_detail);
+    printf("ibus     %-4s %s | %s\n", state->ibus_ok ? "ok" : "warn",
+           state->ibus_engine, state->ibus_component);
     printf("engine   %-4s stored=%s probe=%s\n",
            state->stored_version_ok && (!state->probe_attempted
                                         || state->probe_ok)
@@ -570,6 +684,99 @@ int wdoctor_run(const wdoctor_options *options, const winstall_config *config,
     }
     if (state.plugin_installed && have_paths && !state.searchable) {
         add_warning(&state, "%s", state.search_detail);
+    }
+
+    /* IBus 引擎：缺失或未配置只告警（IBus 可能根本未启用）。 */
+    {
+        char lib_dir[WINSTALL_PATH_CAP];
+
+        if (!wi_join_path(lib_dir, sizeof(lib_dir), state.prefix,
+                          "lib/wetype")
+            || !wi_join_path(state.ibus_engine, sizeof(state.ibus_engine),
+                             lib_dir, "ibus-engine-wetype")) {
+            add_warning(&state, "IBus 引擎路径过长");
+        } else {
+            state.ibus_engine_exists = wi_is_regular(state.ibus_engine);
+            state.ibus_engine_executable =
+                wi_is_executable(state.ibus_engine);
+        }
+        if (have_paths) {
+            snprintf(state.ibus_component, sizeof(state.ibus_component),
+                     "%s", paths.ibus_component);
+            snprintf(state.ibus_env_file, sizeof(state.ibus_env_file), "%s",
+                     paths.ibus_env_file);
+            state.ibus_component_exists =
+                wi_is_regular(state.ibus_component);
+            state.ibus_env_exists = wi_is_regular(state.ibus_env_file);
+            if (state.ibus_component_exists) {
+                char *content = NULL;
+                size_t size = 0;
+
+                if (wi_read_file(state.ibus_component, &content, &size)) {
+                    state.ibus_component_valid =
+                        ibus_component_valid(content);
+                    free(content);
+                }
+            }
+            if (state.ibus_env_exists) {
+                char *content = NULL;
+                size_t size = 0;
+
+                if (wi_read_file(state.ibus_env_file, &content, &size)) {
+                    state.ibus_env_covers =
+                        strstr(content, "IBUS_COMPONENT_PATH=") != NULL
+                        && strstr(content, "ibus/component") != NULL
+                        && strstr(content, "/usr/share/ibus/component") != NULL;
+                    free(content);
+                }
+            }
+        }
+        state.ibus_command_found = find_in_path(
+            "ibus", state.ibus_command, sizeof(state.ibus_command));
+        if (!state.ibus_engine_exists) {
+            add_warning(&state, "IBus 引擎未安装: %s", state.ibus_engine);
+        } else if (!state.ibus_engine_executable) {
+            add_warning(&state, "IBus 引擎不可执行: %s", state.ibus_engine);
+        }
+        if (!have_paths) {
+            add_warning(&state, "HOME 未设置，无法检查 IBus 组件");
+        } else if (!state.ibus_component_exists) {
+            add_warning(&state, "IBus 组件未安装: %s",
+                        state.ibus_component);
+        } else if (!state.ibus_component_valid) {
+            add_warning(&state,
+                        "IBus 组件内容不完整（engine wetype 或 exec）: %s",
+                        state.ibus_component);
+        }
+        if (have_paths && state.ibus_component_exists
+            && !state.ibus_env_exists) {
+            add_warning(&state,
+                        "缺少 IBus environment.d 文件: %s（IBus 1.5.x 不会"
+                        "自动扫描用户组件目录）", state.ibus_env_file);
+        } else if (have_paths && state.ibus_env_exists
+                   && !state.ibus_env_covers) {
+            add_warning(&state,
+                        "IBus environment.d 未覆盖组件目录或缺少系统目录: %s",
+                        state.ibus_env_file);
+        }
+        if (!state.ibus_command_found) {
+            add_warning(&state, "找不到 ibus 命令（IBus 可能未安装）");
+        }
+        state.ibus_ok = state.ibus_engine_exists
+                        && state.ibus_engine_executable
+                        && state.ibus_component_exists
+                        && state.ibus_component_valid
+                        && state.ibus_env_exists
+                        && state.ibus_env_covers
+                        && state.ibus_command_found;
+        if (state.ibus_ok) {
+            snprintf(state.ibus_detail, sizeof(state.ibus_detail),
+                     "引擎与组件已安装，environment.d 已覆盖用户组件目录"
+                     "（重新登录后对 ibus-daemon 生效）");
+        } else {
+            snprintf(state.ibus_detail, sizeof(state.ibus_detail),
+                     "IBus 集成不完整，详见 warnings（IBus 未启用时可忽略）");
+        }
     }
 
     /* 宿主 socket：可选，不存在只是提示。 */

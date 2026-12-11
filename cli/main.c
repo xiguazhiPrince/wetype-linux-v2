@@ -80,7 +80,7 @@ typedef enum {
 static void print_usage(FILE *stream)
 {
     fputs(
-        "wetype - WeType Linux 运行时、fcitx5 插件与安装工具\n"
+        "wetype - WeType Linux 运行时、fcitx5/IBus 前端与安装工具\n"
         "\n"
         "usage:\n"
         "  wetype load --app <WeType.app | Mach-O> [--arch x86_64|arm64]\n"
@@ -3015,7 +3015,8 @@ static void print_install_help_error(void)
             "install: 用法\n"
             "  wetype install [--app <WeType.app>] [--prefix <dir>] [--copy]\n"
             "      [--no-plugin] [--no-autostart] [--enable-autostart]\n"
-            "      [--json]\n");
+            "      [--json]\n"
+            "  总是安装 IBus 引擎与组件；--no-plugin 只跳过 fcitx5 插件。\n");
 }
 
 /* 处理 "--name value" 与 "--name=value" 两种写法。 */

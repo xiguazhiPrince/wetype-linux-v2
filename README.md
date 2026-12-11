@@ -16,7 +16,8 @@
 | S06b | 词典装载（`wetype dicts`） | 完成 |
 | S06c | 会话构造与候选（`wetype type`） | 完成 |
 | S07 | 常驻宿主与本地 IPC（`wetype host`） | 完成 |
-| S08 | fcitx5 插件（真实输入） | 完成 |
+| S08 | fcitx5 插件（X11/KDE） | 完成 |
+| S08b | IBus 引擎（GNOME Wayland） | 完成 |
 | S09 | 本地常用语与剪贴板历史 | 完成 |
 | S10 | 隔离、自愈与断网沙箱 | 完成 |
 | S11 | fcitx5 原生配置页与输入选项 | 完成 |

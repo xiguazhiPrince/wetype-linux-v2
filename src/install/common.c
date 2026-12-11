@@ -77,6 +77,21 @@ bool wi_paths_resolve(winstall_paths *paths, char *err, size_t err_cap)
                      "无法确定 XDG_CONFIG_HOME（HOME=%s）", paths->home);
         return false;
     }
+    {
+        const char *data = getenv("XDG_DATA_HOME");
+
+        if (data != NULL && data[0] == '/') {
+            if (snprintf(paths->data_home, sizeof(paths->data_home), "%s",
+                         data) <= 0) {
+                wi_set_error(err, err_cap, "XDG_DATA_HOME 路径过长");
+                return false;
+            }
+        } else if (!wi_join_path(paths->data_home, sizeof(paths->data_home),
+                                 paths->home, ".local/share")) {
+            wi_set_error(err, err_cap, "用户数据目录路径过长");
+            return false;
+        }
+    }
     if (!wi_join_path(paths->lib_dir, sizeof(paths->lib_dir), paths->home,
                       ".local/lib/fcitx5")
         || !wi_join_path(paths->addon_dir, sizeof(paths->addon_dir),
@@ -85,10 +100,19 @@ bool wi_paths_resolve(winstall_paths *paths, char *err, size_t err_cap)
                          paths->lib_dir, "wetype.so")
         || !wi_join_path(paths->plugin_conf, sizeof(paths->plugin_conf),
                          paths->addon_dir, "wetype.conf")
+        || !wi_join_path(paths->ibus_component_dir,
+                         sizeof(paths->ibus_component_dir), paths->data_home,
+                         "ibus/component")
+        || !wi_join_path(paths->ibus_component,
+                         sizeof(paths->ibus_component),
+                         paths->ibus_component_dir, "wetype.xml")
         || !wi_join_path(paths->env_dir, sizeof(paths->env_dir),
                          paths->config_home, "environment.d")
         || !wi_join_path(paths->env_file, sizeof(paths->env_file),
                          paths->env_dir, "wetype-fcitx5.conf")
+        || !wi_join_path(paths->ibus_env_file,
+                         sizeof(paths->ibus_env_file), paths->env_dir,
+                         "wetype-ibus.conf")
         || !wi_join_path(paths->unit_dir, sizeof(paths->unit_dir),
                          paths->config_home, "systemd/user")
         || !wi_join_path(paths->unit_file, sizeof(paths->unit_file),
@@ -872,10 +896,60 @@ static bool first_existing(const char *const *candidates, size_t count,
     return false;
 }
 
+/* 当前可执行文件所在目录；读不到 /proc/self/exe 时返回空串。 */
+static void exe_directory(char *out, size_t cap)
+{
+    char exe[WINSTALL_PATH_CAP];
+    ssize_t length;
+    char *slash;
+
+    if (out == NULL || cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    length = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (length <= 0) {
+        return;
+    }
+    exe[length] = '\0';
+    if (snprintf(out, cap, "%s", exe) <= 0 || strlen(exe) >= cap) {
+        out[0] = '\0';
+        return;
+    }
+    slash = strrchr(out, '/');
+    if (slash == NULL) {
+        out[0] = '\0';
+    } else if (slash == out) {
+        out[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+}
+
+/* 拼接路径后缀（不经过 snprintf，避免 -Wformat-truncation 噪音）。 */
+static bool concat_path(char *out, size_t cap, const char *base,
+                        const char *suffix)
+{
+    size_t base_length;
+    size_t suffix_length;
+
+    if (out == NULL || cap == 0 || base == NULL || suffix == NULL) {
+        return false;
+    }
+    base_length = strlen(base);
+    suffix_length = strlen(suffix);
+    if (base_length + suffix_length + 1 > cap) {
+        out[0] = '\0';
+        return false;
+    }
+    memcpy(out, base, base_length);
+    memcpy(out + base_length, suffix, suffix_length + 1);
+    return true;
+}
+
 bool wi_find_plugin_sources(char *so, size_t so_cap, char *conf,
                             size_t conf_cap, char *err, size_t err_cap)
 {
-    char exe[WINSTALL_PATH_CAP];
     char exe_dir[WINSTALL_PATH_CAP];
     char build_so[WINSTALL_PATH_CAP];
     char build_conf[WINSTALL_PATH_CAP];
@@ -885,39 +959,21 @@ bool wi_find_plugin_sources(char *so, size_t so_cap, char *conf,
     char installed_conf[WINSTALL_PATH_CAP];
     const char *so_candidates[5];
     const char *conf_candidates[5];
-    ssize_t length;
     winstall_paths paths;
     bool have_paths;
     size_t so_count = 0;
     size_t conf_count = 0;
 
-    memset(exe, 0, sizeof(exe));
-    length = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (length > 0) {
-        exe[length] = '\0';
-    } else {
-        exe[0] = '\0';
-    }
-    if (exe[0] != '\0') {
-        snprintf(exe_dir, sizeof(exe_dir), "%s", exe);
-        {
-            char *slash = strrchr(exe_dir, '/');
-
-            if (slash == NULL) {
-                exe_dir[0] = '\0';
-            } else if (slash == exe_dir) {
-                exe_dir[1] = '\0';
-            } else {
-                *slash = '\0';
-            }
-        }
-        snprintf(build_so, sizeof(build_so), "%s/fcitx5/wetype.so", exe_dir);
-        snprintf(build_conf, sizeof(build_conf), "%s/../data/wetype.conf",
-                 exe_dir);
-        snprintf(root_so, sizeof(root_so), "%s/build/fcitx5/wetype.so",
-                 exe_dir);
-        snprintf(root_conf, sizeof(root_conf), "%s/data/wetype.conf",
-                 exe_dir);
+    exe_directory(exe_dir, sizeof(exe_dir));
+    if (exe_dir[0] != '\0') {
+        (void)concat_path(build_so, sizeof(build_so), exe_dir,
+                          "/fcitx5/wetype.so");
+        (void)concat_path(build_conf, sizeof(build_conf), exe_dir,
+                          "/../data/wetype.conf");
+        (void)concat_path(root_so, sizeof(root_so), exe_dir,
+                          "/build/fcitx5/wetype.so");
+        (void)concat_path(root_conf, sizeof(root_conf), exe_dir,
+                          "/data/wetype.conf");
     } else {
         build_so[0] = build_conf[0] = root_so[0] = root_conf[0] = '\0';
     }
@@ -957,6 +1013,82 @@ bool wi_find_plugin_sources(char *so, size_t so_cap, char *conf,
                      build_conf[0] != '\0' ? build_conf : "-",
                      root_conf[0] != '\0' ? root_conf : "-",
                      installed_conf[0] != '\0' ? installed_conf : "-");
+        return false;
+    }
+    return true;
+}
+
+bool wi_find_ibus_sources(const char *prefix, char *engine, size_t engine_cap,
+                          char *xml, size_t xml_cap, char *err,
+                          size_t err_cap)
+{
+    char exe_dir[WINSTALL_PATH_CAP];
+    char build_engine[WINSTALL_PATH_CAP];
+    char exe_engine[WINSTALL_PATH_CAP];
+    char installed_engine[WINSTALL_PATH_CAP];
+    char build_xml[WINSTALL_PATH_CAP];
+    char exe_xml[WINSTALL_PATH_CAP];
+    char installed_xml[WINSTALL_PATH_CAP];
+    const char *engine_candidates[5];
+    const char *xml_candidates[5];
+    winstall_paths paths;
+    size_t engine_count = 0;
+    size_t xml_count = 0;
+
+    build_engine[0] = exe_engine[0] = installed_engine[0] = '\0';
+    build_xml[0] = exe_xml[0] = installed_xml[0] = '\0';
+    exe_directory(exe_dir, sizeof(exe_dir));
+    if (exe_dir[0] != '\0') {
+        (void)concat_path(build_engine, sizeof(build_engine), exe_dir,
+                          "/../tools/wetype-ibus");
+        (void)concat_path(exe_engine, sizeof(exe_engine), exe_dir,
+                          "/tools/wetype-ibus");
+        (void)concat_path(build_xml, sizeof(build_xml), exe_dir,
+                          "/../data/wetype-ibus.xml");
+        (void)concat_path(exe_xml, sizeof(exe_xml), exe_dir,
+                          "/data/wetype-ibus.xml");
+    }
+    if (prefix != NULL && prefix[0] == '/') {
+        (void)concat_path(installed_engine, sizeof(installed_engine), prefix,
+                          "/lib/wetype/ibus-engine-wetype");
+    }
+    if (wi_paths_resolve(&paths, NULL, 0)) {
+        snprintf(installed_xml, sizeof(installed_xml), "%s",
+                 paths.ibus_component);
+    }
+
+    engine_candidates[engine_count++] = getenv("WETYPE_IBUS_ENGINE");
+    engine_candidates[engine_count++] = build_engine;
+    engine_candidates[engine_count++] = exe_engine;
+    engine_candidates[engine_count++] = installed_engine;
+    engine_candidates[engine_count] = NULL;
+    xml_candidates[xml_count++] = getenv("WETYPE_IBUS_XML");
+    xml_candidates[xml_count++] = build_xml;
+    xml_candidates[xml_count++] = exe_xml;
+    xml_candidates[xml_count++] = installed_xml;
+    xml_candidates[xml_count] = NULL;
+
+    if (!first_existing(engine_candidates, engine_count, engine,
+                        engine_cap)) {
+        wi_set_error(
+            err, err_cap,
+            "找不到 IBus 引擎脚本（尝试: %s, %s, %s, %s）；请确认仓库的 "
+            "tools/wetype-ibus 存在",
+            engine_candidates[0] != NULL ? engine_candidates[0] : "-",
+            build_engine[0] != '\0' ? build_engine : "-",
+            exe_engine[0] != '\0' ? exe_engine : "-",
+            installed_engine[0] != '\0' ? installed_engine : "-");
+        return false;
+    }
+    if (!first_existing(xml_candidates, xml_count, xml, xml_cap)) {
+        wi_set_error(
+            err, err_cap,
+            "找不到 IBus 组件描述模板（尝试: %s, %s, %s, %s）；请确认仓库的 "
+            "data/wetype-ibus.xml 存在",
+            xml_candidates[0] != NULL ? xml_candidates[0] : "-",
+            build_xml[0] != '\0' ? build_xml : "-",
+            exe_xml[0] != '\0' ? exe_xml : "-",
+            installed_xml[0] != '\0' ? installed_xml : "-");
         return false;
     }
     return true;

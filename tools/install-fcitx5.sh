@@ -37,9 +37,14 @@ install_user() {
     install -m 0755 "$ROOT/build/fcitx5/wetype.so" "$lib_dir/wetype.so"
     install -m 0644 "$ROOT/data/wetype.conf" "$addon_dir/wetype.conf"
 
+    # 注意：FCITX_ADDON_DIRS 是【替换】默认搜索路径，不是追加。
+    # 只写我们自己的目录会导致 fcitx5 找不到 libdbus.so / librime.so 等系统
+    # 插件，dbus addon 加载失败 → fcitx5 不注册 org.fcitx.Fcitx5 → 输入法
+    # 完全不可用（实测踩过）。所以必须把系统前缀也列进去。
     cat >"$env_file" <<'ENVEOF'
-# wetype fcitx5 addon: fcitx5 只从系统前缀或 FCITX_ADDON_DIRS 找插件库。
-FCITX_ADDON_DIRS=$HOME/.local/lib/fcitx5:${FCITX_ADDON_DIRS}
+# wetype fcitx5 addon: FCITX_ADDON_DIRS 会替换 fcitx5 的默认插件搜索路径，
+# 所以必须同时保留系统前缀，否则 dbus/rime 等系统 addon 会加载失败。
+FCITX_ADDON_DIRS=$HOME/.local/lib/fcitx5:/usr/lib/x86_64-linux-gnu/fcitx5:${FCITX_ADDON_DIRS}
 ENVEOF
 
     echo "已安装（用户级）："
@@ -50,7 +55,7 @@ ENVEOF
     echo "当前会话需要重启 fcitx5 才会生效。请你自己执行下面这一行"
     echo "（脚本不会自动执行，避免打断你正在用的输入法）："
     echo
-    echo "  FCITX_ADDON_DIRS=${lib_dir} fcitx5 -r --replace"
+    echo "  FCITX_ADDON_DIRS=${lib_dir}:/usr/lib/x86_64-linux-gnu/fcitx5 fcitx5 -r --replace"
     echo
     echo "下次登录后，${env_file} 会让 FCITX_ADDON_DIRS 自动生效。"
     print_verify "$lib_dir"
@@ -75,7 +80,7 @@ print_verify() {
 
     echo
     echo "验证方法（隔离实例，不影响当前的 fcitx5）："
-    echo "  FCITX_ADDON_DIRS=${lib_dir} dbus-run-session -- \\"
+    echo "  FCITX_ADDON_DIRS=${lib_dir}:/usr/lib/x86_64-linux-gnu/fcitx5 dbus-run-session -- \\"
     echo "      fcitx5 -D --ui=none --verbose='*=4' 2>&1 | grep wetype"
     echo "应看到：Loaded addon wetype 和 Found 1 input method(s) in addon wetype"
 }

@@ -18,10 +18,14 @@
 typedef struct {
     char home[WINSTALL_PATH_CAP];
     char config_home[WINSTALL_PATH_CAP];
+    char data_home[WINSTALL_PATH_CAP];    /* $XDG_DATA_HOME 或 ~/.local/share */
     char lib_dir[WINSTALL_PATH_CAP];      /* ~/.local/lib/fcitx5 */
     char addon_dir[WINSTALL_PATH_CAP];    /* ~/.local/share/fcitx5/addon */
     char plugin_so[WINSTALL_PATH_CAP];
     char plugin_conf[WINSTALL_PATH_CAP];
+    char ibus_component_dir[WINSTALL_PATH_CAP]; /* <data_home>/ibus/component */
+    char ibus_component[WINSTALL_PATH_CAP];     /* .../wetype.xml */
+    char ibus_env_file[WINSTALL_PATH_CAP];      /* environment.d/wetype-ibus.conf */
     char env_dir[WINSTALL_PATH_CAP];      /* $XDG_CONFIG_HOME/environment.d */
     char env_file[WINSTALL_PATH_CAP];
     char unit_dir[WINSTALL_PATH_CAP];     /* $XDG_CONFIG_HOME/systemd/user */
@@ -68,6 +72,18 @@ bool wi_json_get_long(const char *json, const char *key, long *out);
  */
 bool wi_find_plugin_sources(char *so, size_t so_cap, char *conf,
                             size_t conf_cap, char *err, size_t err_cap);
+
+/*
+ * 找 IBus 引擎脚本与组件描述模板：
+ *   1. WETYPE_IBUS_ENGINE / WETYPE_IBUS_XML
+ *   2. 从 /proc/self/exe 推断的构建树（tools/wetype-ibus、data/wetype-ibus.xml）
+ *   3. 已安装的副本（<prefix>/lib/wetype/ibus-engine-wetype、
+ *      ~/.local/share/ibus/component/wetype.xml，用于重装）
+ * 返回的组件模板由调用方把 @WETYPE_IBUS_ENGINE@ 替换成实际路径。
+ */
+bool wi_find_ibus_sources(const char *prefix, char *engine, size_t engine_cap,
+                          char *xml, size_t xml_cap, char *err,
+                          size_t err_cap);
 
 /* systemd unit 写入；不执行 enable。 */
 bool wi_write_systemd_unit(const char *prefix, const char *app_path,

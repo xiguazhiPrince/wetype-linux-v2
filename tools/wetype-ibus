@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""wetype-ibus —— 微信输入法 Linux 宿主的 IBus 引擎前端。
+
+两种运行模式：
+
+  --ibus
+      由 ibus-daemon 按组件描述拉起：注册名为
+      ``org.freedesktop.IBus.Wetype`` 的 IBus 服务，提供 ``wetype`` 引擎。
+
+  --selftest <socket> [--json]
+      不经过 IBus，直接用引擎内部的宿主客户端跑一遍真实往返：
+      ping → open → 逐键 ``nihao`` → 断言候选含「你好」→ 选中该候选
+      → 断言上屏「你好」→ reset → close。成功退出 0，失败退出 9。
+
+宿主协议见 docs/07-host.md，IBus 集成见 docs/08b-ibus.md。
+
+设计约束（规格 docs/stages/S08b.md）：
+
+* 宿主不可达时**静默降级**：按键返回 False，按键照常交给应用，不崩溃、
+  不阻塞；短暂退避后自动重试。
+* ``--selftest`` 必须真的走宿主往返，不允许伪造结果。
+* 所有诊断只写 stderr（且需要 WETYPE_IBUS_DEBUG=1），stdout 留给
+  IBus 与 selftest 的 JSON。
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+
+COMPONENT_NAME = "org.freedesktop.IBus.Wetype"
+ENGINE_NAME = "wetype"
+MAX_CANDIDATES = 32
+HOST_RESPONSE_CAP = 1 << 20
+SELFTEST_TIMEOUT = 10.0   # selftest 每次往返的上限（宿主本地，正常约 2ms）
+ENGINE_TIMEOUT = 1.0      # 交互路径的上限：宿主卡死时最多阻塞 1 秒
+RETRY_INTERVAL = 1.0      # 宿主不可达后的重试间隔
+
+try:
+    import gi
+
+    gi.require_version("IBus", "1.0")
+    from gi.repository import GLib, GObject, IBus
+except Exception as _ibus_import_error:  # noqa: BLE001 - 依赖缺失时给出可读提示
+    GLib = GObject = IBus = None
+    _IBUS_IMPORT_ERROR = _ibus_import_error
+else:
+    _IBUS_IMPORT_ERROR = None
+
+_DEBUG = bool(os.environ.get("WETYPE_IBUS_DEBUG"))
+
+
+def debug(message, *args):
+    """只在 WETYPE_IBUS_DEBUG=1 时写 stderr；永远不碰 stdout。"""
+    if not _DEBUG:
+        return
+    try:
+        text = message % args if args else message
+        sys.stderr.write("wetype-ibus: %s\n" % text)
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 - 诊断失败不能影响输入
+        pass
+
+
+def default_socket_path():
+    """宿主 socket 路径优先级：WETYPE_SOCKET > XDG_RUNTIME_DIR > HOME。"""
+    override = os.environ.get("WETYPE_SOCKET") or ""
+    if override:
+        return override
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or ""
+    if runtime.startswith("/"):
+        return os.path.join(runtime, "wetype-linux", "host.sock")
+    home = os.environ.get("HOME") or ""
+    if home.startswith("/"):
+        return os.path.join(home, ".local", "share", "wetype-linux", "run",
+                            "host.sock")
+    return "/tmp/wetype-linux-host.sock"
+
+
+class HostError(Exception):
+    """宿主返回错误、协议异常或连接断开。"""
+
+
+class HostClient:
+    """最小 ndjson 宿主客户端：一行请求、一行响应，同一连接严格顺序。"""
+
+    def __init__(self, path, timeout):
+        self.path = path
+        self.timeout = timeout
+        self.session = 0
+        self._socket = None
+        self._buffer = b""
+
+    # ---- 连接 ---------------------------------------------------------
+
+    def connect(self):
+        self.close()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.path)
+        except OSError:
+            sock.close()
+            raise
+        self._socket = sock
+        self._buffer = b""
+
+    def close(self):
+        if self._socket is not None:
+            try:
+                self._socket.close()
+            except OSError:
+                pass
+            self._socket = None
+        self._buffer = b""
+        self.session = 0
+
+    @property
+    def connected(self):
+        return self._socket is not None
+
+    # ---- 收发 ---------------------------------------------------------
+
+    def _read_line(self):
+        while b"\n" not in self._buffer:
+            chunk = self._socket.recv(65536)
+            if not chunk:
+                raise HostError("宿主关闭了连接")
+            self._buffer += chunk
+            if len(self._buffer) > HOST_RESPONSE_CAP:
+                raise HostError("宿主响应过长")
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        try:
+            response = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise HostError("宿主响应不是合法 JSON: %s" % error)
+        if not isinstance(response, dict):
+            raise HostError("宿主响应不是 JSON 对象")
+        return response
+
+    def call(self, op, **fields):
+        if self._socket is None:
+            raise HostError("未连接宿主")
+        request = {"op": op}
+        request.update(fields)
+        line = json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
+        try:
+            self._socket.sendall(line)
+        except OSError as error:
+            raise HostError("写入宿主失败: %s" % error)
+        response = self._read_line()
+        if not response.get("ok"):
+            raise HostError(response.get("error") or ("%s 失败" % op))
+        return response
+
+    # ---- 协议操作 -----------------------------------------------------
+
+    def ping(self):
+        return self.call("ping")
+
+    def open_session(self):
+        response = self.call("open")
+        try:
+            session = int(response.get("session", 0))
+        except (TypeError, ValueError):
+            raise HostError("open 响应缺少 session")
+        if session <= 0:
+            raise HostError("open 返回了非法 session")
+        self.session = session
+        return session
+
+    def key(self, char):
+        return self.call("key", session=self.session, key=char)
+
+    def select(self, index=None, text=None):
+        fields = {"session": self.session}
+        if text is not None:
+            fields["text"] = text
+        else:
+            fields["index"] = int(index)
+        return self.call("select", **fields)
+
+    def reset(self):
+        return self.call("reset", session=self.session)
+
+    def close_session(self):
+        if not self.session:
+            return
+        try:
+            self.call("close", session=self.session)
+        finally:
+            self.session = 0
+
+
+def candidate_texts(response):
+    """从 key 响应里取出候选文本（保持宿主顺序，去掉非字符串项）。"""
+    items = response.get("candidates") or []
+    texts = []
+    for item in items:
+        if isinstance(item, dict):
+            text = item.get("text")
+        else:
+            text = item
+        if isinstance(text, str):
+            texts.append(text)
+        if len(texts) >= MAX_CANDIDATES:
+            break
+    return texts
+
+
+def keyval_character(IBus, keyval):
+    """把 IBus keyval 转成单个可打印字符；非可打印返回 None。"""
+    try:
+        value = IBus.keyval_to_unicode(keyval)
+    except Exception:  # noqa: BLE001 - 未知 keyval 交给系统处理
+        return None
+    if isinstance(value, str):
+        return value if len(value) == 1 else None
+    if isinstance(value, int):
+        if 0x20 <= value <= 0x7E:
+            return chr(value)
+    return None
+
+
+# ----------------------------------------------------------------------
+# --selftest：不经过 IBus 的宿主往返自检
+# ----------------------------------------------------------------------
+
+def run_selftest(socket_path, as_json):
+    result = {
+        "ok": False,
+        "socket": socket_path,
+        "candidates": [],
+    }
+    client = HostClient(socket_path, SELFTEST_TIMEOUT)
+    stage = "connect"
+    try:
+        client.connect()
+        stage = "ping"
+        pong = client.ping()
+        result["engine"] = pong.get("engine") or "unknown"
+        stage = "open"
+        client.open_session()
+        stage = "key"
+        preedit = ""
+        candidates = []
+        for char in "nihao":
+            response = client.key(char)
+            preedit = response.get("preedit") or ""
+            candidates = candidate_texts(response)
+        result["preedit"] = preedit
+        result["candidates"] = candidates
+        stage = "select"
+        try:
+            selected = candidates.index("你好") + 1
+        except ValueError:
+            raise HostError("候选里没有「你好」: %r" % (candidates,))
+        result["selected"] = selected
+        committed = client.select(index=selected).get("committed") or ""
+        result["committed"] = committed
+        if committed != "你好":
+            raise HostError("上屏结果不是「你好」: %r" % committed)
+        stage = "close"
+        try:
+            client.reset()
+        except (HostError, OSError) as error:
+            debug("selftest reset 失败（不影响结论）: %s", error)
+        try:
+            client.close_session()
+        except (HostError, OSError) as error:
+            debug("selftest close 失败（不影响结论）: %s", error)
+        result["ok"] = True
+        result["stage"] = "done"
+    except Exception as error:  # noqa: BLE001 - 任何失败都写进 JSON 并退出 9
+        result["error"] = str(error) or error.__class__.__name__
+        result["stage"] = stage
+    finally:
+        client.close()
+
+    if as_json:
+        sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    if result["ok"]:
+        if not as_json:
+            print("selftest ok: socket=%s engine=%s candidates=%d committed=%s"
+                  % (socket_path, result.get("engine"),
+                     len(result["candidates"]), result.get("committed")))
+        return 0
+    if not as_json:
+        sys.stderr.write("selftest failed at %s: %s\n"
+                         % (result.get("stage"), result.get("error")))
+    return 9
+
+
+# ----------------------------------------------------------------------
+# --ibus：IBus 引擎
+# ----------------------------------------------------------------------
+
+if IBus is not None:
+    _IGNORED_MODIFIERS = (
+        IBus.ModifierType.CONTROL_MASK
+        | IBus.ModifierType.SUPER_MASK
+        | IBus.ModifierType.HYPER_MASK
+        | IBus.ModifierType.META_MASK
+        | IBus.ModifierType.MOD1_MASK
+        | IBus.ModifierType.MOD4_MASK
+    )
+
+    class WeTypeEngine(IBus.Engine):
+        """每个输入上下文一个实例；宿主会话随焦点打开/关闭。"""
+
+        __gtype_name__ = "WeTypeEngine"
+
+        def __init__(self, bus, object_path, socket_path=None):
+            super().__init__(
+                connection=bus.get_connection(),
+                object_path=object_path,
+            )
+            self._bus = bus
+            self._socket_path = socket_path or default_socket_path()
+            self._client = None
+            self._preedit = ""
+            self._candidates = []
+            self._retry_at = 0.0
+
+        # ---- 宿主生命周期 --------------------------------------------
+
+        def _ensure_session(self):
+            if self._client is not None and self._client.connected:
+                return True
+            now = time.monotonic()
+            if now < self._retry_at:
+                return False
+            client = HostClient(self._socket_path, ENGINE_TIMEOUT)
+            try:
+                client.connect()
+                client.open_session()
+            except (OSError, HostError) as error:
+                client.close()
+                self._retry_at = now + RETRY_INTERVAL
+                debug("宿主不可达（%s），静默降级: %s", self._socket_path,
+                      error)
+                return False
+            self._client = client
+            self._retry_at = 0.0
+            debug("宿主会话已打开: session=%s", client.session)
+            return True
+
+        def _drop_session(self, backoff):
+            client = self._client
+            self._client = None
+            if client is not None:
+                try:
+                    if client.session:
+                        client.close_session()
+                except (OSError, HostError) as error:
+                    debug("关闭宿主会话失败: %s", error)
+                finally:
+                    client.close()
+            self._preedit = ""
+            self._candidates = []
+            if backoff:
+                self._retry_at = time.monotonic() + RETRY_INTERVAL
+            else:
+                self._retry_at = 0.0
+
+        # ---- 界面 ----------------------------------------------------
+
+        def _clear_display(self):
+            self.update_preedit_text(IBus.Text.new_from_string(""), 0, False)
+            self.hide_lookup_table()
+
+        def _update_display(self):
+            self.update_preedit_text(
+                IBus.Text.new_from_string(self._preedit),
+                len(self._preedit),
+                bool(self._preedit),
+            )
+            if not self._candidates:
+                self.hide_lookup_table()
+                return
+            table = IBus.LookupTable.new(9, 0, True, False)
+            for candidate in self._candidates:
+                table.append_candidate(IBus.Text.new_from_string(candidate))
+            self.update_lookup_table(table, True)
+
+        # ---- 选词 ----------------------------------------------------
+
+        def _commit_index(self, index):
+            if not self._ensure_session():
+                return False
+            try:
+                response = self._client.select(index=index)
+            except (OSError, HostError) as error:
+                debug("选词失败，降级: %s", error)
+                self._drop_session(backoff=True)
+                self._clear_display()
+                return False
+            committed = response.get("committed") or ""
+            debug("选第 %d 条候选: %r", index, committed)
+            self._preedit = ""
+            self._candidates = []
+            self._clear_display()
+            if committed:
+                self.commit_text(IBus.Text.new_from_string(committed))
+            return True
+
+        def _reset_host(self):
+            if self._client is None:
+                return
+            try:
+                self._client.reset()
+            except (OSError, HostError) as error:
+                debug("reset 失败，降级: %s", error)
+                self._drop_session(backoff=True)
+
+        # ---- IBus vfuncs ---------------------------------------------
+
+        def do_process_key_event(self, keyval, keycode, state):
+            del keycode  # 宿主只吃字符，不需要硬件 keycode
+            state = int(state)
+            if state & int(IBus.ModifierType.RELEASE_MASK):
+                return False
+            if state & int(_IGNORED_MODIFIERS):
+                return False
+
+            if keyval in (IBus.KEY_Escape, IBus.KEY_BackSpace):
+                # 没有正在进行的组合时交还应用（例如退格删正文）。
+                if not self._preedit and not self._candidates:
+                    return False
+                self._reset_host()
+                self._preedit = ""
+                self._candidates = []
+                self._clear_display()
+                return True
+
+            character = keyval_character(IBus, keyval)
+            if not character:
+                return False
+
+            # 数字 1..9：选对应候选。用 keyval_to_unicode 同时覆盖小键盘。
+            if len(character) == 1 and "1" <= character <= "9":
+                if not self._preedit and not self._candidates:
+                    return False
+                index = ord(character) - ord("0")
+                if index > len(self._candidates):
+                    # 候选不够时吞掉数字，避免把数字插进正在组合的预编辑。
+                    return True
+                return self._commit_index(index)
+
+            # 空格：有候选时选第一项；没有候选时交还应用。
+            if character == " ":
+                if not self._candidates:
+                    return False
+                return self._commit_index(1)
+
+            # 其余可打印 ASCII 交给宿主。
+            if not 0x20 <= ord(character) <= 0x7E:
+                return False
+            if not self._ensure_session():
+                return False
+            try:
+                response = self._client.key(character)
+            except (OSError, HostError) as error:
+                debug("按键转发失败，降级: %s", error)
+                self._drop_session(backoff=True)
+                self._clear_display()
+                return False
+            self._preedit = response.get("preedit") or ""
+            self._candidates = candidate_texts(response)
+            self._update_display()
+            return True
+
+        def do_focus_in(self):
+            self._preedit = ""
+            self._candidates = []
+            self._clear_display()
+            self._retry_at = 0.0
+            if self._client is not None:
+                # 复用连接时先清宿主组合，避免上一个焦点残留。
+                self._reset_host()
+            self._ensure_session()
+
+        def do_focus_out(self):
+            self._drop_session(backoff=False)
+            self._clear_display()
+
+        def do_reset(self):
+            self._reset_host()
+            self._preedit = ""
+            self._candidates = []
+            self._clear_display()
+
+        def do_destroy(self):
+            self.do_focus_out()
+            IBus.Engine.do_destroy(self)
+
+    class WeTypeFactory(IBus.Factory):
+        """按引擎名创建 WeTypeEngine；对象路径与 ibus-table 的做法一致。"""
+
+        __gtype_name__ = "WeTypeFactory"
+
+        def __init__(self, bus, socket_path=None):
+            super().__init__(
+                connection=bus.get_connection(),
+                object_path=IBus.PATH_FACTORY,
+            )
+            self._bus = bus
+            self._socket_path = socket_path
+            self._created = 0
+
+        def do_create_engine(self, engine_name):
+            del engine_name  # 组件里只有一个引擎
+            self._created += 1
+            object_path = "%s/%s/%d" % (IBus.PATH_FACTORY, ENGINE_NAME,
+                                        self._created)
+            return WeTypeEngine(self._bus, object_path, self._socket_path)
+
+
+def run_engine(socket_path=None):
+    if IBus is None:
+        sys.stderr.write("wetype-ibus: 无法加载 IBus Python 绑定: %s\n"
+                         % (_IBUS_IMPORT_ERROR,))
+        sys.stderr.write("wetype-ibus: 请安装 python3-gi 与 "
+                         "gir1.2-ibus-1.0\n")
+        return 2
+    IBus.init()
+    bus = IBus.Bus()
+    if not bus.is_connected():
+        sys.stderr.write("wetype-ibus: 连不上 IBus 总线（ibus-daemon "
+                         "没在运行？）\n")
+        return 2
+    factory = WeTypeFactory(bus, socket_path)
+    result = bus.request_name(COMPONENT_NAME, 0)
+    if not result:
+        debug("request_name(%s) 返回 %r（可能有另一个实例在跑）",
+              COMPONENT_NAME, result)
+    bus.connect("disconnected", lambda *_args: IBus.quit())
+    debug("IBus 引擎已启动: component=%s engine=%s socket=%s",
+          COMPONENT_NAME, ENGINE_NAME,
+          socket_path or default_socket_path())
+    try:
+        IBus.main()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            factory.destroy()
+        except Exception as error:  # noqa: BLE001 - 退出路径不再抛异常
+            debug("销毁 factory 失败: %s", error)
+    return 0
+
+
+# ----------------------------------------------------------------------
+# 命令行
+# ----------------------------------------------------------------------
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="wetype-ibus",
+        description="微信输入法 Linux 宿主的 IBus 引擎",
+    )
+    parser.add_argument(
+        "--ibus", action="store_true",
+        help="IBus 引擎模式（ibus-daemon 按组件描述拉起时使用）")
+    parser.add_argument(
+        "--selftest", metavar="SOCKET",
+        help="不经 IBus，直接验证宿主往返（成功 0，失败 9）")
+    parser.add_argument(
+        "--json", action="store_true",
+        help="--selftest 以 JSON 输出")
+    parser.add_argument(
+        "--socket", metavar="PATH",
+        help="覆盖宿主 socket 路径（默认 $WETYPE_SOCKET 或运行时目录）")
+    parser.add_argument(
+        "--version", action="version", version="wetype-ibus 1.0.0")
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # ibus-daemon 未来版本可能附加参数；不认识也不影响引擎。
+        debug("忽略未知参数: %s", " ".join(unknown))
+    return args
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.selftest is not None:
+        return run_selftest(args.selftest, args.json)
+    return run_engine(args.socket)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
