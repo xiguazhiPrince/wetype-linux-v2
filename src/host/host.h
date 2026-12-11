@@ -20,7 +20,9 @@ typedef struct whost_engine whost_engine;
 
 typedef struct {
     char text[WHOST_CANDIDATE_CAP];
-    char id[128];
+    /* 候选 id 是引擎内部的不透明串：实测整句候选可到 200+ 字节，
+     * 太小会导致 id 被丢弃，select 时传空 id 会让引擎 FATAL 退出。 */
+    char id[512];
     uint32_t id_len;
     bool from_phrase;
 } whost_candidate;
@@ -31,6 +33,11 @@ typedef struct {
     size_t preedit_len;
     whost_candidate candidates[WHOST_MAX_CANDIDATES];
     size_t candidate_count;
+    /* 选词上屏后为 true，直到下一次按键。期间引擎仍可能推送候选事件，
+     * 但那些候选 id 属于新状态，拿它们去 select 会让引擎判定
+     * invalid candidate_id 并致命退出（实测会导致输入中断），
+     * 因此这段时间必须拒绝 select、忽略候选更新。 */
+    bool awaiting_key;
     bool committed;
     char committed_text[WHOST_CANDIDATE_CAP];
 } whost_session;

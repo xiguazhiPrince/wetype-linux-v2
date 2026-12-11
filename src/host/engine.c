@@ -62,10 +62,12 @@ static void collect_iterator(whost_engine *engine, uint64_t iterator)
             memcpy(slot->text, text, n);
             slot->text[n] = '\0';
         }
-        if (id != NULL && id_len > 0 && id_len < sizeof(slot->id)) {
-            memcpy(slot->id, id, id_len);
-            slot->id_len = id_len;
+        if (id == NULL || id_len == 0 || id_len >= sizeof(slot->id)) {
+            /* 没有可用 id 的候选无法安全上屏（引擎会 FATAL），跳过。 */
+            continue;
         }
+        memcpy(slot->id, id, id_len);
+        slot->id_len = id_len;
         entry->candidate_count++;
     }
 }
@@ -95,9 +97,11 @@ static void host_listener(uint64_t session, const int32_t *types,
             entry->candidate_count = 0;
             memcpy(&iterator, payload, 8);
             memcpy(&cloud, (const char *)payload + 16, 8);
-            collect_iterator(engine, iterator);
-            if (cloud != 0 && cloud != iterator) {
-                collect_iterator(engine, cloud);
+            if (!entry->awaiting_key) {
+                collect_iterator(engine, iterator);
+                if (cloud != 0 && cloud != iterator) {
+                    collect_iterator(engine, cloud);
+                }
             }
             if (iterator != 0) {
                 wsession_delete_iterator(engine->macho, engine->api,
@@ -411,6 +415,7 @@ int whost_key(whost_engine *engine, uint64_t session, char key)
         return WERR_INPUT;
     }
     entry->candidate_count = 0;
+    entry->awaiting_key = false;
     entry->committed = false;
     entry->committed_text[0] = '\0';
     memset(&input, 0, sizeof(input));
@@ -443,9 +448,25 @@ int whost_select(whost_engine *engine, uint64_t session, int index,
     const char *chosen_id = NULL;
     uint32_t chosen_id_len = 0;
     bool chosen_from_phrase = false;
+    /*
+     * 选中项必须复制到本地：wsession_select 会同步跑引擎，期间可能回调
+     * 候选事件（listener 覆盖 entry->candidates），让 chosen_id 指向的
+     * 内存当场失效，引擎于是判定 invalid candidate_id 并 FATAL 退出。
+     * 长句输入更容易触发（候选更新更频繁），表现为“按空格选词打不出来”。
+     */
+    char chosen_text_buf[WHOST_CANDIDATE_CAP];
+    char chosen_id_buf[512];
     int rc;
 
     if (entry == NULL || entry->handle == 0) {
+        return WERR_INPUT;
+    }
+    /*
+     * 上屏之后、下一次按键之前不存在可选的候选：此时引擎内部候选 id
+     * 已经换代，拿旧 id 去 select 会让引擎 FATAL(invalid candidate_id)
+     * 直接退出（实测输入中途崩溃）。这里必须先拒绝。
+     */
+    if (entry->awaiting_key) {
         return WERR_INPUT;
     }
     if (text != NULL && text[0] != '\0') {
@@ -474,6 +495,17 @@ int whost_select(whost_engine *engine, uint64_t session, int index,
     }
     entry->committed = false;
     entry->committed_text[0] = '\0';
+    snprintf(chosen_text_buf, sizeof(chosen_text_buf), "%s", chosen_text);
+    chosen_text = chosen_text_buf;
+    if (chosen_id != NULL && chosen_id_len > 0
+        && chosen_id_len < sizeof(chosen_id_buf)) {
+        memcpy(chosen_id_buf, chosen_id, chosen_id_len);
+        chosen_id_buf[chosen_id_len] = '\0';
+        chosen_id = chosen_id_buf;
+    } else {
+        chosen_id = NULL;
+        chosen_id_len = 0;
+    }
     if (chosen_from_phrase) {
         int reset_rc;
 
@@ -493,6 +525,7 @@ int whost_select(whost_engine *engine, uint64_t session, int index,
         entry->preedit[0] = '\0';
         entry->preedit_len = 0;
         entry->candidate_count = 0;
+        entry->awaiting_key = true;
         return WERR_OK;
     }
     engine->active = entry;
@@ -511,6 +544,7 @@ int whost_select(whost_engine *engine, uint64_t session, int index,
     entry->preedit[0] = '\0';
     entry->preedit_len = 0;
     entry->candidate_count = 0;
+    entry->awaiting_key = true;
     return WERR_OK;
 }
 
@@ -530,6 +564,7 @@ int whost_reset(whost_engine *engine, uint64_t session)
     entry->preedit[0] = '\0';
     entry->preedit_len = 0;
     entry->candidate_count = 0;
+    entry->awaiting_key = false;
     entry->committed = false;
     entry->committed_text[0] = '\0';
     return rc;
