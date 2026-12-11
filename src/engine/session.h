@@ -59,10 +59,29 @@ typedef struct {
     uint8_t reserved_0f0[0x38];     /* 0x0f0..0x127 */
     uint8_t flag_128;               /* 0x128 官方构造点写 1 */
     uint8_t reserved_129[0x0f];     /* 0x129..0x137 */
+    uint8_t tail[2048 - 0x138];     /* 官方 create_session 传 2048 字节 */
 } wsession_config;
 
-_Static_assert(sizeof(wsession_config) == 0x138,
-               "wxime_create_session config must be 0x138 bytes");
+_Static_assert(sizeof(wsession_config) == 2048,
+               "wxime_create_session config must be 2048 bytes");
+
+/*
+ * 官方 mac-capi 把 40 字节 GroupSyncInfo 嵌进 session config +0xf8。
+ * 我们之前从未写它，字段全 0（unknown=false → 引擎认为“已加入群组 0”），
+ * hint updater 的异常很可能就来自这里。
+ */
+typedef struct {
+    uint8_t unknown;     /* 官方首场景 true */
+    uint8_t debug;       /* false */
+    uint8_t padding[6];
+    uint64_t group_id;             /* +0x08 */
+    uint64_t functions;            /* +0x10 */
+    uint64_t phrase_version;       /* +0x18 */
+    uint64_t dictionary_version;   /* +0x20 */
+} wsession_group_sync;
+
+_Static_assert(sizeof(wsession_group_sync) == 40,
+               "GroupSyncInfo must be 40 bytes");
 _Static_assert(offsetof(wsession_config, async) == 0x000, "async @ 0x000");
 _Static_assert(offsetof(wsession_config, flag_01) == 0x001, "flag_01 @ 0x001");
 _Static_assert(offsetof(wsession_config, type) == 0x004, "type @ 0x004");
@@ -93,9 +112,15 @@ _Static_assert(offsetof(wsession_config, flag_128) == 0x128,
  */
 void wsession_config_init(wsession_config *config);
 
-/* 会话事件监听器：官方 add_session_listener 允许传一个 4 参数函数 + userdata。 */
-typedef void (*wsession_listener)(void *userdata, void *a1, void *a2,
-                                  void *a3, void *a4);
+/*
+ * 会话事件监听器（官方 WeTypeX 签名）：
+ *   listener(session, types[], payloads[], count, opaque)
+ * types[i]==0 候选更新（payload[0]=iterator, payload[2]=cloud iterator），
+ * types[i]==2 上屏提交（payload[0]=text, payload[8]=len）。
+ */
+typedef void (*wsession_listener)(uint64_t session, const int32_t *types,
+                                  void *const *payloads, uint32_t count,
+                                  void *opaque);
 
 typedef struct {
     uint64_t create;
@@ -168,7 +193,7 @@ typedef struct {
     uint64_t fd_or_null; /* 0x00 文件模式填 0 */
     const char *path;    /* 0x08 */
     int32_t id;          /* 0x10 index.json 的 type */
-    int32_t dict_type;   /* 0x14 index.json 的 dict_type */
+    int32_t version;   /* 0x14 index.json 的 dict_type */
 } wsession_dict_entry;
 
 _Static_assert(sizeof(wsession_dict_entry) == 0x18,
@@ -204,10 +229,11 @@ typedef struct {
     uint32_t value_64;     /* 0x64 */
     int32_t value_68;      /* 0x68 */
     int32_t value_6c;      /* 0x6c 初始化为 -1 */
+    uint8_t reserved_70[512 - 0x70]; /* 官方 candidate_next 写 512 字节 */
 } wsession_candidate;
 
-_Static_assert(sizeof(wsession_candidate) == 0x70,
-               "candidate record must be 0x70 bytes");
+_Static_assert(sizeof(wsession_candidate) == 512,
+               "candidate record must be 512 bytes");
 _Static_assert(offsetof(wsession_candidate, text) == 0x00, "candidate text");
 _Static_assert(offsetof(wsession_candidate, text_len) == 0x08,
                "candidate text_len");
@@ -223,6 +249,15 @@ _Static_assert(offsetof(wsession_candidate, value_50) == 0x50,
  */
 int wsession_candidate_next(const wmacho *macho, const wsession_api *api,
                             uint64_t iterator, wsession_candidate *out);
+
+/* 选中候选（官方 12 参数形态，后 7 个为空）。 */
+int wsession_select(const wmacho *macho, const wsession_api *api,
+                    uint64_t session, const char *text, uint32_t text_len,
+                    const char *id, uint32_t id_len);
+
+/* 读完事件里的 iterator 必须删除。 */
+int wsession_delete_iterator(const wmacho *macho, const wsession_api *api,
+                             uint64_t iterator);
 
 /*
  * 把候选结构里的 text/comment 拷贝成宿主字符串。

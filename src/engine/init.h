@@ -34,6 +34,9 @@ typedef struct {
 int wengine_initialize(const wmacho *macho, const char *engine_path,
                        wengine_init_result *out);
 
+/* 最近一次 wengine_initialize 使用的 _wxime_config 地址（诊断用）。 */
+const void *wengine_last_config(void);
+
 /*
  * 官方 initialize 会把 config+0x88 处保存的指针装进引擎的“致命错误
  * 回调”槽（0x10273f680）；错误路径直接 `call *槽`，所以该值必须是一个

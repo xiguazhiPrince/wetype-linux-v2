@@ -5,6 +5,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 void wsession_config_init(wsession_config *config)
@@ -25,20 +26,31 @@ void wsession_config_init(wsession_config *config)
         return;
     }
     memset(config, 0, sizeof(*config));
+    {
+        /*
+         * 官方 create_service_session：memcpy(config + 0xf8, &current_group_sync,
+         * 40)，current_group_sync = {unknown=true, debug=false, 0,0,0,0}。
+         */
+        wsession_group_sync sync;
+
+        memset(&sync, 0, sizeof(sync));
+        sync.unknown = 1;
+        sync.debug = 0;
+        memcpy((uint8_t *)config + 0xf8, &sync, sizeof(sync));
+    }
     /*
      * 官方构造点 0x1002af765 / 0x1002af837 的两个常量。其余字段在官方
      * 代码里来自运行时设置/环境探测，宿主按 0 处理。
      */
     config->flag_01 = 1;
     config->flag_128 = 1;
-    *(const char **)((uint8_t *)config + 0x40) = zero;
-    *(int32_t *)((uint8_t *)config + 0x48) = 1;
-    *(const char **)((uint8_t *)config + 0x58) = zero;
-    *(int32_t *)((uint8_t *)config + 0x60) = 1;
-    *(const char **)((uint8_t *)config + 0x68) = zero;
-    *(int32_t *)((uint8_t *)config + 0x70) = 1;
-    *(const char **)((uint8_t *)config + 0x78) = zero;
-    *(int32_t *)((uint8_t *)config + 0x80) = 1;
+    /*
+     * 官方 WeTypeX 的 2048 字节 config 是清零的，不含这几个 string_view；
+     * 我们之前往 +0x40..+0x80 写 "0" 会覆盖 correction/input/most_likely
+     * 等会话选项字节（cloud 开关就在这一带），导致云请求被意外打开。
+     * UserID 已由宿主的 install_global_user_id 全局注入，这里保持清零。
+     */
+    (void)zero;
 }
 
 typedef struct {
@@ -156,12 +168,12 @@ int wsession_process_input(const wmacho *macho, const wsession_api *api,
      * 结构内容官方也没初始化，宿主给一个足够大的清零缓冲；第 5 参是
      * flags（整串输入为 0x10）。
      */
-    {
-        static uint8_t process_result[0x200];
-
-        memset(process_result, 0, sizeof(process_result));
-        args[3] = (uint64_t)(uintptr_t)process_result;
-    }
+    /*
+     * 官方 WeTypeX：process_input(engine, key, 1, nullptr, 0)。
+     * 传本地 result 缓冲会让引擎走另一条路径（之前 hint updater 的
+     * 越界异常就来自那里）。
+     */
+    args[3] = 0;
     args[4] = (uint32_t)input->flags;
     rc = wcall_multi(api->process_input, 5, args, &rax);
     if (rc != WERR_OK) {
@@ -249,6 +261,48 @@ int wsession_reset_user_id(const wmacho *macho, const wsession_api *api,
         return rc;
     }
     wlog_verbose("phase=session call=reset_user_id uin=\"%s\"", uin);
+    return WERR_OK;
+}
+
+int wsession_select(const wmacho *macho, const wsession_api *api,
+                    uint64_t session, const char *text, uint32_t text_len,
+                    const char *id, uint32_t id_len)
+{
+    uint64_t args[12];
+    uint64_t rax = 0;
+    int rc;
+
+    if (macho == NULL || api == NULL || session == 0 || text == NULL) {
+        return WERR_INPUT;
+    }
+    memset(args, 0, sizeof(args));
+    args[0] = session;
+    args[1] = (uint64_t)(uintptr_t)text;
+    args[2] = text_len;
+    args[3] = (uint64_t)(uintptr_t)id;
+    args[4] = id_len;
+    rc = wcall_multi(api->select_candidate, 12, args, &rax);
+    if (rc != WERR_OK) {
+        return rc;
+    }
+    wlog_verbose("phase=session call=select_candidate ret=0x%" PRIx64, rax);
+    return WERR_OK;
+}
+
+int wsession_delete_iterator(const wmacho *macho, const wsession_api *api,
+                             uint64_t iterator)
+{
+    uint64_t args[1];
+    uint64_t rax = 0;
+
+    if (macho == NULL || api == NULL || iterator == 0
+        || api->delete_iterator == 0) {
+        return WERR_INPUT;
+    }
+    args[0] = iterator;
+    if (wcall_multi(api->delete_iterator, 1, args, &rax) != WERR_OK) {
+        return WERR_CALL;
+    }
     return WERR_OK;
 }
 

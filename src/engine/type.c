@@ -4,6 +4,8 @@
 #include "common/util.h"
 #include "engine/call.h"
 #include "engine/init.h"
+#include "engine/loop.h"
+#include "engine/patch.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -108,7 +110,8 @@ bool wtype_locate_dict_dir(const char *app, const char *explicit_dir,
 typedef struct {
     const char *name;
     int32_t type;      /* index.json 的 type */
-    int32_t dict_type; /* index.json 的 dict_type，add_cell_dict 的第二个参数 */
+    int32_t version;   /* index.json 的 version（config_dict 第 4 个字段） */
+    int32_t dict_type; /* index.json 的 dict_type（cell dict 用） */
     bool core;         /* 拼音候选闭环所需的最小集合 */
 } wtype_dict;
 
@@ -118,37 +121,139 @@ typedef struct {
  * 主词库 + 简拼 + 语言模型 + 两个 cell dict。
  */
 static const wtype_dict g_dicts[] = {
-    { "mdltrpc.bin", 0x40005, 0, false },
-    { "tts.bin", 0x10025, 0, false },
-    { "ln2py.bin", 0x1000b, 0, false },
-    { "wsd.bin", 0x1000d, 0, false },
-    { "prism_v2.bin", 0x1002a, 0, false },
-    { "bwcnenmac.bin", 0x10001, 0, true },
-    { "md.bin", 0x40001, 0, false },
-    { "stt.bin", 0x10024, 0, false },
-    { "swbdnc.bin", 0x80003, 3, false },
-    { "bwcnmacv8.bin", 0x1002d, 0, false },
-    { "cell_dict.sc.zh", 0x00000, 1, false },
-    { "swbd86.bin", 0x80003, 3, false },
-    { "ckvdmac.bin", 0x10056, 4, false },
-    { "hpmac_base.bin", 0x40000, 6, true },
-    { "mpd_e2e.bin", 0x10049, 5, false },
-    { "nlrgpt2_nnlm.bin", 0x10015, 8, true },
-    { "bccn.bin", 0x10002, 0, true },
-    { "wwkvc2e.bin", 0x1001e, 0, false },
-    { "bwcjpmac_jianpin.bin", 0x1000a, 9, true },
-    { "decgnr.bin", 0x10062, 5, false },
-    { "cell_dict.hf.zh", 0x00000, 1, false },
-    { "swbd98.bin", 0x80003, 3, false },
-    { "lmcnmac.bin", 0x20000, 0, true },
-    { "pcc.bin", 0x1001d, 0, false },
-    { "editpinyin.bin", 0x10059, 0, false },
-    { "noun_tag_dict.bin", 0x1002c, 0, false },
-    { "wkvc2e.pc.bin", 0x10011, 0, false },
-    { "sepd.bin", 0x10023, 0, false },
-    { "slwd_pc_second_level.bin", 0x1000f, 7, false },
-    { "bwcnmac.bin", 0x10000, 0, true },
+    { "mdltrpc.bin", 0x40005, 485, 0, false },
+    { "tts.bin", 0x10025, 586, 0, true },
+    { "ln2py.bin", 0x1000b, 962, 0, true },
+    { "wsd.bin", 0x1000d, 1045, 0, true },
+    { "prism_v2.bin", 0x1002a, 51, 0, true },
+    { "bwcnenmac.bin", 0x10001, 1226, 0, true },
+    { "md.bin", 0x40001, 1022, 0, true },
+    { "stt.bin", 0x10024, 583, 0, true },
+    { "swbdnc.bin", 0x80003, 950, 3, true },
+    { "bwcnmacv8.bin", 0x1002d, 41, 0, true },
+    { "cell_dict.sc.zh", 0x00000, 867, 1, false },
+    { "swbd86.bin", 0x80003, 959, 3, true },
+    { "ckvdmac.bin", 0x10056, 456, 4, true },
+    { "hpmac_base.bin", 0x40000, 1512, 6, true },
+    { "mpd_e2e.bin", 0x10049, 675, 5, true },
+    { "nlrgpt2_nnlm.bin", 0x10015, 1146, 8, true },
+    { "bccn.bin", 0x10002, 1028, 0, true },
+    { "wwkvc2e.bin", 0x1001e, 992, 0, true },
+    { "bwcjpmac_jianpin.bin", 0x1000a, 1169, 9, true },
+    { "decgnr.bin", 0x10062, 1119, 5, true },
+    { "cell_dict.hf.zh", 0x00000, 547, 1, false },
+    { "swbd98.bin", 0x80003, 941, 3, true },
+    { "lmcnmac.bin", 0x20000, 1267, 0, true },
+    { "pcc.bin", 0x1001d, 1008, 0, true },
+    { "editpinyin.bin", 0x10059, 100, 0, true },
+    { "noun_tag_dict.bin", 0x1002c, 48, 0, true },
+    { "wkvc2e.pc.bin", 0x10011, 1536, 0, true },
+    { "sepd.bin", 0x10023, 620, 0, true },
+    { "slwd_pc_second_level.bin", 0x1000f, 1306, 7, true },
+    { "bwcnmac.bin", 0x10000, 1346, 0, true },
 };
+
+/*
+ * searcher（ZhMostLikelySequelSearcherV2）要求 DictManager 里存在两个
+ * “合成”词典：
+ *   kind 8 AssociateWbDict（文件尾 end-0x20 处 magic=0x0b, version=1）
+ *   kind 9 AssociateKVDict（magic=0x0e, version=1）
+ * 官方 App 在用户数据目录生成它们；宿主在 <engine>/synth/ 下按同样
+ * 格式生成，再以 id=0x10008/0x10009 追加进 config 条目。
+ *
+ * 文件格式（实测）：0x108 字节，全 0，偏移 0xE8 写 {u32 magic, u32 1}。
+ */
+static int prepare_synth_dicts(const char *user_dict_path,
+                               wsession_dict_entry *entries,
+                               size_t *entry_count, size_t max_entries)
+{
+    static const char *names[2] = { "assoc_wb.bin", "assoc_kv.bin" };
+    static const unsigned char magics[2] = { 0x0b, 0x0e };
+    static const int32_t ids[2] = { 0x10008, 0x10009 };
+    char engine_dir[4096];
+    char synth_dir[4096];
+    size_t suffix_len = strlen("/user_dict");
+    size_t path_len = strlen(user_dict_path);
+    size_t i;
+
+    if (path_len > suffix_len
+        && strcmp(user_dict_path + path_len - suffix_len, "/user_dict") == 0) {
+        if (path_len - suffix_len >= sizeof(engine_dir)) {
+            wlog_error("phase=type detail=\"engine 路径过长\"");
+            return WERR_INPUT;
+        }
+        memcpy(engine_dir, user_dict_path, path_len - suffix_len);
+        engine_dir[path_len - suffix_len] = '\0';
+    } else {
+        snprintf(engine_dir, sizeof(engine_dir), "%s", user_dict_path);
+    }
+    if (snprintf(synth_dir, sizeof(synth_dir), "%s/synth", engine_dir) <= 0
+        || strlen(synth_dir) >= sizeof(synth_dir) - 1) {
+        wlog_error("phase=type detail=\"synth 路径过长\"");
+        return WERR_INPUT;
+    }
+    if (mkdir(synth_dir, 0775) != 0 && errno != EEXIST) {
+        wlog_error("phase=type synth=\"%s\" errno=%d", synth_dir, errno);
+        return WERR_INPUT;
+    }
+    for (i = 0; i < 2; i++) {
+        unsigned char body[0x108];
+        char path[4096];
+        FILE *file;
+        size_t index = *entry_count;
+
+        if (index >= max_entries) {
+            wlog_error("phase=type detail=\"config 条目超过上限\"");
+            return WERR_INPUT;
+        }
+        memset(body, 0, sizeof(body));
+        body[sizeof(body) - 0x20] = magics[i];
+        body[sizeof(body) - 0x1c] = 1;
+        if (snprintf(path, sizeof(path), "%s/%s", synth_dir, names[i]) <= 0
+            || strlen(path) >= sizeof(path) - 1) {
+            return WERR_INPUT;
+        }
+        file = fopen(path, "wb");
+        if (file == NULL) {
+            wlog_error("phase=type synth=\"%s\" errno=%d", path, errno);
+            return WERR_INPUT;
+        }
+        if (fwrite(body, 1, sizeof(body), file) != sizeof(body)) {
+            fclose(file);
+            wlog_error("phase=type synth=\"%s\" detail=\"写入不完整\"",
+                       path);
+            return WERR_INPUT;
+        }
+        fclose(file);
+        entries[index].fd_or_null = 0;
+        entries[index].path = strdup(path);
+        entries[index].id = ids[i];
+        entries[index].version = 0;
+        if (entries[index].path == NULL) {
+            return WERR_INPUT;
+        }
+        wlog_info("phase=type synth dict=\"%s\" id=0x%x", path,
+                  (unsigned)ids[i]);
+        *entry_count = index + 1;
+    }
+    return WERR_OK;
+}
+
+static bool dict_is_core_name(const char *name)
+{
+    static const char *const names[] = {
+        "bwcnmac.bin", "bwcjmac_jianpin.bin", "bwcnenmac.bin",
+        "lmcnmac.bin", "hpmac_base.bin", "bccn.bin", "nlrgpt2_nnlm.bin"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(name, names[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static int load_dicts(const wmacho *macho, const wsession_api *api,
                       const char *dict_dir, const char *user_dict_path,
@@ -166,6 +271,10 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
     for (i = 0; i < sizeof(g_dicts) / sizeof(g_dicts[0]); i++) {
         char path[4096];
 
+        if (getenv("WETYPE_CORE_ONLY") != NULL
+            && !dict_is_core_name(g_dicts[i].name)) {
+            continue;
+        }
         if (!load_all && !g_dicts[i].core) {
             const char *test = getenv("WETYPE_TEST_DICT");
             bool wanted = false;
@@ -225,7 +334,7 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
         entries[entry_count].fd_or_null = 0;
         entries[entry_count].path = strdup(path);
         entries[entry_count].id = g_dicts[i].type;
-        entries[entry_count].dict_type = g_dicts[i].dict_type;
+        entries[entry_count].version = g_dicts[i].version;
         if (entries[entry_count].path == NULL) {
             wlog_error("phase=type detail=\"strdup 失败\"");
             return WERR_INPUT;
@@ -233,6 +342,10 @@ static int load_dicts(const wmacho *macho, const wsession_api *api,
         wlog_info("phase=type dict=\"%s\" id=0x%x", path,
                   (unsigned)g_dicts[i].type);
         entry_count++;
+    }
+    rc = prepare_synth_dicts(user_dict_path, entries, &entry_count, 32);
+    if (rc != WERR_OK) {
+        return rc;
     }
     if (entry_count == 0) {
         wlog_error("phase=type detail=\"没有加载任何词典\"");
@@ -332,12 +445,59 @@ static void dump_engine_globals(void)
 /* 监听器取证                                                          */
 /* ------------------------------------------------------------------ */
 
+static void copy_text(char *dst, size_t dst_size, const char *src,
+                      int32_t len);
+
 typedef struct {
     wtype_result *result;
     bool dump;
     uint64_t session;
     uint64_t events;
+    const wmacho *macho;
+    const wsession_api *api;
 } wtype_listener_ctx;
+
+static void collect_from_iterator(wtype_listener_ctx *ctx, uint64_t iterator)
+{
+    if (ctx == NULL || ctx->result == NULL || iterator == 0
+        || ctx->macho == NULL || ctx->api == NULL) {
+        return;
+    }
+    while (ctx->result->count < WTYPE_MAX_CANDIDATES) {
+        wsession_candidate candidate;
+        wtype_candidate *slot;
+        int rc;
+
+        memset(&candidate, 0, sizeof(candidate));
+        rc = wsession_candidate_next(ctx->macho, ctx->api, iterator,
+                                     &candidate);
+        if (rc <= 0) {
+            break;
+        }
+        slot = &ctx->result->candidates[ctx->result->count];
+        slot->index = (int)ctx->result->count + 1;
+        copy_text(slot->text, sizeof(slot->text),
+                  (const char *)(uintptr_t)candidate.text,
+                  candidate.text_len);
+        copy_text(slot->comment, sizeof(slot->comment),
+                  (const char *)(uintptr_t)candidate.comment,
+                  candidate.comment_len);
+        {
+            const char *id = NULL;
+            uint32_t id_len = 0;
+
+            memcpy(&id, (const char *)&candidate + 0x20, 8);
+            memcpy(&id_len, (const char *)&candidate + 0x28, 4);
+            if (id != NULL && id_len > 0 && id_len < sizeof(slot->id)) {
+                memcpy(slot->id, id, id_len);
+                slot->id_len = id_len;
+            } else {
+                slot->id_len = 0;
+            }
+        }
+        ctx->result->count++;
+    }
+}
 
 static void dump_hex(const char *tag, uint64_t address, size_t limit)
 {
@@ -371,29 +531,66 @@ static void dump_hex(const char *tag, uint64_t address, size_t limit)
 }
 
 /*
- * 引擎通过官方适配层调用：
- *   fn(rdi=session, rsi=a2, rdx=a3, rcx=a4, r8=userdata)
- * 适配层每个观察点给的回调参数含义不同，S06 先原样取证，
- * 再按“可能是 const char* / 长度结构”做保守尝试。
+ * 官方 WeTypeX 监听器签名：
+ *   listener(session, types[], payloads[], count, opaque)
+ * types 0 = 候选更新，payload[0] = iterator、payload[2] = cloud iterator；
+ * types 2 = 上屏提交，payload[0] = text、payload[8] = len。
  */
-static void session_event(void *a1, void *a2, void *a3, void *a4, void *userdata)
+static void session_event(uint64_t session, const int32_t *types,
+                          void *const *payloads, uint32_t count,
+                          void *opaque)
 {
-    wtype_listener_ctx *ctx = (wtype_listener_ctx *)userdata;
+    wtype_listener_ctx *ctx = (wtype_listener_ctx *)opaque;
+    uint32_t i;
 
+    (void)session;
     if (ctx == NULL) {
         return;
     }
     ctx->events++;
-    if (!ctx->dump) {
-        return;
+    if (ctx->dump) {
+        fprintf(stderr, "EVENT #%" PRIu64 " count=%u\n", ctx->events,
+                count);
     }
-    fprintf(stderr,
-            "EVENT #%" PRIu64 " session=0x%" PRIx64 " a1=%p a2=%p a3=%p"
-            " a4=0x%" PRIxPTR " self=0x%" PRIx64 "\n",
-            ctx->events, ctx->session, a1, a2, a3, (uintptr_t)a4,
-            ctx->session);
-    dump_hex("a2", (uint64_t)(uintptr_t)a2, 64);
-    dump_hex("a3", (uint64_t)(uintptr_t)a3, 64);
+    for (i = 0; i < count; i++) {
+        int32_t type = types != NULL ? types[i] : -1;
+        void *payload = payloads != NULL ? payloads[i] : NULL;
+
+        if (payload == NULL) {
+            continue;
+        }
+        if (type == 0) {
+            uint64_t iterator = 0;
+            uint64_t cloud = 0;
+
+            /* 每个候选更新事件代表当前完整候选集，先清空旧结果。 */
+            ctx->result->count = 0;
+            memcpy(&iterator, payload, 8);
+            memcpy(&cloud, (const char *)payload + 16, 8);
+            collect_from_iterator(ctx, iterator);
+            if (cloud != 0 && cloud != iterator) {
+                collect_from_iterator(ctx, cloud);
+            }
+            if (iterator != 0) {
+                wsession_delete_iterator(ctx->macho, ctx->api, iterator);
+            }
+            if (cloud != 0 && cloud != iterator) {
+                wsession_delete_iterator(ctx->macho, ctx->api, cloud);
+            }
+        } else if (type == 2) {
+            const char *text = NULL;
+            uint32_t length = 0;
+
+            memcpy(&text, payload, 8);
+            memcpy(&length, (const char *)payload + 8, 4);
+            if (text != NULL && length > 0) {
+                copy_text(ctx->result->committed_text,
+                          sizeof(ctx->result->committed_text), text,
+                          (int32_t)length);
+                ctx->result->committed = true;
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -715,16 +912,52 @@ int wtype_run(const wmacho *macho, const wsession_api *api,
     if (rc != WERR_OK) {
         wlog_warn("phase=type step=global_user_id pre rc=%d", rc);
     }
+    /*
+     * 完整输入管线还需要引擎核心 TU 的静态构造器（rune/syllable/
+     * bitvec/nnlm 等，清单在 required.c）；runtime-report/version
+     * 等命令不需要，保持默认关闭。
+     */
     wengine_set_fatal_handler(type_fatal_handler);
+    /*
+     * 必须在 initialize 之前装：官方在 initialize 期间用栈上的
+     * ConfigView 创建 GlobalSessionMgr 单例；钩子在同一时刻复刻。
+     */
+    rc = wengine_install_session_hook(macho);
+    if (rc != WERR_OK) {
+        wlog_error("phase=type step=session_hook rc=%d", rc);
+        return rc;
+    }
+    rc = wengine_install_fatal_hook(macho);
+    if (rc != WERR_OK) {
+        wlog_error("phase=type step=fatal_hook rc=%d", rc);
+        return rc;
+    }
+    rc = wengine_install_visitor_probe(macho);
+    if (rc != WERR_OK) {
+        wlog_error("phase=type step=visitor_probe rc=%d", rc);
+        return rc;
+    }
     rc = wengine_initialize(macho, engine_path, &init_result);
     if (rc != WERR_OK) {
         wlog_error("phase=type step=initialize rc=%d", rc);
         return rc;
     }
+    /*
+     * 官方 App 的 run loop 从 initialize 起就在跑；宿主必须在
+     * config_dict/create_session 之前把 io_context 驱动起来，否则
+     * 这期间 post 的任务没人执行。
+     */
+    wengine_start_io_loops();
+
     dump_engine_globals();
     rc = install_global_user_id();
     if (rc != WERR_OK) {
         wlog_warn("phase=type step=global_user_id rc=%d", rc);
+    }
+    rc = wengine_apply_patches(macho);
+    if (rc != WERR_OK) {
+        wlog_error("phase=type step=patch rc=%d", rc);
+        return rc;
     }
     rc = wtype_patch_log_appender();
     if (rc != WERR_OK) {
@@ -776,6 +1009,43 @@ int wtype_run(const wmacho *macho, const wsession_api *api,
     }
 
     wsession_config_init(&config);
+    {
+        /*
+         * 官方 WeTypeX create_service_session 之前会调用
+         * _wxime_group_sync_info_changed(GroupSyncInfo{unknown=true,...})，
+         * 让 core 的全局同步状态与会话一致。40 字节结构按值传递。
+         */
+        wsession_group_sync sync;
+
+        memset(&sync, 0, sizeof(sync));
+        sync.unknown = 1;
+        ((void (*)(wsession_group_sync))(uintptr_t)0x10090a470ULL)(sync);
+        wlog_info("phase=type group_sync_info_changed called");
+    }
+
+    if (getenv("WETYPE_WARMUP") != NULL) {
+        const char *mode = getenv("WETYPE_WARMUP");
+        uint64_t args[1];
+        uint64_t rax = 0;
+
+        args[0] = (strcmp(mode, "config") == 0)
+                      ? (uint64_t)(uintptr_t)wengine_last_config()
+                      : 0;
+        rc = wcall_multi(0x10090a680ULL, 1, args, &rax);
+        wlog_info("phase=type warmup mode=%s arg=0x%llx rc=%d rax=0x%llx",
+                  mode, (unsigned long long)args[0], rc,
+                  (unsigned long long)rax);
+    }
+
+    if (getenv("WETYPE_BOOT_SLEEP_MS") != NULL) {
+        long ms = strtol(getenv("WETYPE_BOOT_SLEEP_MS"), NULL, 0);
+
+        if (ms > 0 && ms < 30000) {
+            wlog_info("phase=type boot_sleep ms=%ld", ms);
+            usleep((useconds_t)(ms * 1000));
+        }
+    }
+
     rc = wsession_create(macho, api, &config, &session);
     if (rc != WERR_OK) {
         wlog_error("phase=type step=create_session rc=%d", rc);
@@ -783,10 +1053,52 @@ int wtype_run(const wmacho *macho, const wsession_api *api,
     }
     wlog_info("phase=type session=0x%" PRIx64, session);
 
+    if (getenv("WETYPE_CURSOR") != NULL) {
+        static const char empty[] = "";
+        uint64_t args[8];
+        uint64_t rax = 0;
+
+        args[0] = session;
+        args[1] = (uint64_t)(uintptr_t)empty;
+        args[2] = 0;
+        args[3] = (uint64_t)(uintptr_t)empty;
+        args[4] = 0;
+        args[5] = (uint64_t)(uintptr_t)empty;
+        args[6] = 0;
+        args[7] = 0;
+        rc = wcall_multi(0x1008ffea0ULL, 8, args, &rax);
+        wlog_info("phase=type cursor rc=%d", rc);
+    }
+    if (getenv("WETYPE_BOOL_OPTS") != NULL) {
+        char *copy = strdup(getenv("WETYPE_BOOL_OPTS"));
+        char *token = copy != NULL ? strtok(copy, ";,") : NULL;
+
+        while (token != NULL) {
+            char *equals = strchr(token, '=');
+            uint64_t args[3];
+            uint64_t rax = 0;
+
+            if (equals != NULL) {
+                *equals = '\0';
+                args[0] = session;
+                args[1] = (uint64_t)strtoul(token, NULL, 0);
+                args[2] = (uint64_t)strtoul(equals + 1, NULL, 0);
+                rc = wcall_multi(0x1008ffa80ULL, 3, args, &rax);
+                wlog_info("phase=type bool_opt key=0x%llx value=%llu rc=%d",
+                          (unsigned long long)args[1],
+                          (unsigned long long)args[2], rc);
+            }
+            token = strtok(NULL, ";,");
+        }
+        free(copy);
+    }
+
     memset(&listener_ctx, 0, sizeof(listener_ctx));
     listener_ctx.result = result;
     listener_ctx.dump = options->dump_events;
     listener_ctx.session = session;
+    listener_ctx.macho = macho;
+    listener_ctx.api = api;
     rc = wsession_add_listener(macho, api, session, session_event,
                                &listener_ctx);
     if (rc != WERR_OK) {
@@ -794,18 +1106,145 @@ int wtype_run(const wmacho *macho, const wsession_api *api,
         return rc;
     }
 
+    if (getenv("WETYPE_DICT_PROBE") != NULL) {
+        uint64_t args[4];
+        uint64_t rax = 0;
+        uint64_t this_ptr[2];
+        int probe_index;
+
+        memset(this_ptr, 0, sizeof(this_ptr));
+        rc = wcall_multi(0x100e7d760ULL, 0, NULL, &rax);
+        wlog_info("phase=probe getter rc=%d rax=0x%" PRIx64, rc, rax);
+        this_ptr[0] = rax;
+        this_ptr[1] = rax + 0x38;
+        for (probe_index = 0; probe_index < 2; probe_index++) {
+            unsigned char vec[0x40];
+            uint64_t begin = 0;
+            uint64_t end = 0;
+
+            memset(vec, 0, sizeof(vec));
+            args[0] = (uint64_t)(uintptr_t)vec;
+            args[1] = this_ptr[probe_index];
+            args[2] = (uint64_t)(uintptr_t)"nihao";
+            args[3] = 5;
+            rc = wcall_multi(0x100a51890ULL, 4, args, &rax);
+            memcpy(&begin, vec, sizeof(begin));
+            memcpy(&end, vec + 8, sizeof(end));
+            wlog_info("phase=probe lookup[%d] this=0x%" PRIx64
+                      " rc=%d begin=0x%" PRIx64 " end=0x%" PRIx64
+                      " bytes=%" PRIu64,
+                      probe_index, this_ptr[probe_index], rc, begin, end,
+                      end > begin ? end - begin : 0);
+        }
+    }
+
     memset(&input, 0, sizeof(input));
-    input.text = options->text;
-    input.text_len = (int32_t)strlen(options->text);
     input.context = "";
     input.context_len = 0;
-    input.flags = 0x10; /* 整串输入；官方注释里 flags 的 0x10 位表示一次性送整串 */
-    rc = wsession_process_input(macho, api, session, &input, &ret);
-    if (rc != WERR_OK) {
-        wlog_error("phase=type step=process_input rc=%d", rc);
-        return rc;
+    /*
+     * 真实输入法是逐键喂的（每次一个字符、flags=0）。整串 + flags=0x10
+     * 会走“整串精确查找”分支，MISS 后 syllable graph 为空，特征构建
+     * 会踩空链表。这里按字符逐个 process_input，最后统一取候选。
+     */
+    if (getenv("WETYPE_INPUT_LEGACY") == NULL) {
+        /* 官方 WeTypeX 形态（默认）：逐键、result=NULL、flags=0。 */
+        size_t key_index;
+        size_t text_len = strlen(options->text);
+
+        for (key_index = 0; key_index < text_len; key_index++) {
+            input.text = options->text + key_index;
+            input.text_len = 1;
+            input.flags = 0;
+            ret = 0;
+            rc = wsession_process_input(macho, api, session, &input, &ret);
+            wlog_info("phase=type ref_key[%zu]=\"%c\" rc=%d ret=%d",
+                      key_index, options->text[key_index], rc, ret);
+            if (rc != WERR_OK) {
+                wlog_error("phase=type step=process_input ref_key rc=%d",
+                           rc);
+                return rc;
+            }
+        }
+    } else {
+    {
+        const char *flags_env = getenv("WETYPE_INPUT_FLAGS");
+        int flags = 0x10;
+        bool per_key = getenv("WETYPE_INPUT_KEYS") != NULL;
+
+        if (flags_env != NULL) {
+            flags = (int)strtol(flags_env, NULL, 0);
+        }
+        if (getenv("WETYPE_INPUT_TWOSTEP") != NULL) {
+            const char *space = strchr(options->text, ' ');
+            char first[256];
+            size_t first_len = space != NULL
+                                   ? (size_t)(space - options->text)
+                                   : strlen(options->text);
+
+            if (first_len >= sizeof(first)) {
+                first_len = sizeof(first) - 1;
+            }
+            memcpy(first, options->text, first_len);
+            first[first_len] = '\0';
+            input.text = first;
+            input.text_len = (int32_t)first_len;
+            input.flags = flags;
+            rc = wsession_process_input(macho, api, session, &input, &ret);
+            wlog_info("phase=type two_step[1]=\"%s\" rc=%d ret=%d", first,
+                      rc, ret);
+            if (rc != WERR_OK) {
+                wlog_error("phase=type step=process_input two_step1 rc=%d",
+                           rc);
+                return rc;
+            }
+            if (space != NULL && space[1] != '\0') {
+                input.text = space + 1;
+                input.text_len = (int32_t)strlen(space + 1);
+                input.flags = flags;
+                rc = wsession_process_input(macho, api, session, &input,
+                                            &ret);
+                wlog_info("phase=type two_step[2]=\"%s\" rc=%d ret=%d",
+                          space + 1, rc, ret);
+                if (rc != WERR_OK) {
+                    wlog_error("phase=type step=process_input two_step2"
+                               " rc=%d", rc);
+                    return rc;
+                }
+            }
+        } else if (per_key) {
+            size_t key_index;
+            size_t text_len = strlen(options->text);
+
+            for (key_index = 0; key_index < text_len; key_index++) {
+                input.text = options->text + key_index;
+                input.text_len = 1;
+                input.flags = flags;
+                ret = 0;
+                rc = wsession_process_input(macho, api, session, &input,
+                                            &ret);
+                wlog_info("phase=type key[%zu]=\"%c\" flags=0x%x rc=%d"
+                          " ret=%d", key_index, options->text[key_index],
+                          flags, rc, ret);
+                if (rc != WERR_OK) {
+                    wlog_error("phase=type step=process_input key=%zu"
+                               " rc=%d", key_index, rc);
+                    return rc;
+                }
+            }
+        } else {
+            input.text = options->text;
+            input.text_len = (int32_t)strlen(options->text);
+            input.flags = flags;
+            rc = wsession_process_input(macho, api, session, &input, &ret);
+            wlog_info("phase=type process_input flags=0x%x rc=%d ret=%d",
+                      flags, rc, ret);
+            if (rc != WERR_OK) {
+                wlog_error("phase=type step=process_input rc=%d", rc);
+                return rc;
+            }
+        }
     }
-    collect_candidates(macho, api, session, result);
+    }
     if (options->keys) {
         /*
          * --keys：按字节逐个送按键（flags=0），每次之后重新收集，保留最后
@@ -828,7 +1267,7 @@ int wtype_run(const wmacho *macho, const wsession_api *api,
                            rc);
                 return rc;
             }
-            collect_candidates(macho, api, session, &per_key);
+            (void)per_key;
             if (per_key.count > 0) {
                 *result = per_key;
                 snprintf(result->input, sizeof(result->input), "%s",
@@ -840,14 +1279,24 @@ int wtype_run(const wmacho *macho, const wsession_api *api,
               " candidates=%zu", ret, listener_ctx.events, result->count);
 
     if (options->select > 0) {
-        /*
-         * 阻塞点：wxime_select_candidate（0x1008fd7a0）的 12 个参数
-         * （rdi..r9 + 6 个栈参数）含义尚未确认，两个官方调用点传的
-         * 结构体也不一样。没有确认前不做“猜测式调用”，避免越界写。
-         */
-        wlog_error("phase=type step=select detail=\"wxime_select_candidate"
-                   " 的参数语义尚未确认，--select 暂不可用\"");
-        return WERR_INPUT;
+        wtype_candidate *chosen;
+
+        if ((size_t)options->select > result->count) {
+            wlog_error("phase=type step=select index=%d out-of-range"
+                       " count=%zu", options->select, result->count);
+            return WERR_INPUT;
+        }
+        chosen = &result->candidates[options->select - 1];
+        rc = wsession_select(macho, api, session, chosen->text,
+                             (uint32_t)strlen(chosen->text), chosen->id,
+                             chosen->id_len);
+        if (rc != WERR_OK) {
+            wlog_error("phase=type step=select rc=%d", rc);
+            return rc;
+        }
+        wlog_info("phase=type select index=%d text=\"%s\" committed=\"%s\"",
+                  options->select, chosen->text,
+                  result->committed ? result->committed_text : "");
     }
     return WERR_OK;
 }

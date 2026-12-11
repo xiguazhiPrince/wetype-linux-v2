@@ -28,6 +28,8 @@ typedef struct {
     int index;                /* 1 起 */
     char text[WTYPE_TEXT_CAP];
     char comment[WTYPE_TEXT_CAP];
+    char id[128];             /* 官方候选 id（select_candidate 用） */
+    uint32_t id_len;
 } wtype_candidate;
 
 typedef struct {

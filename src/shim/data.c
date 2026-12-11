@@ -320,6 +320,17 @@ void *wtype_tlv_bootstrap_impl(void *descriptor)
         if (block == NULL) {
             return NULL;
         }
+        /*
+         * Darwin TLV 语义：__thread_data 是静态初始值模板。引擎的
+         * async::detail::wait_for_task 就是通过 thread_local 函数指针
+         * 分派到 0x101210b70，模板不复制的话这个槽是 0，process_input
+         * 会 jmp 到空地址。
+         *
+         * 实测布局：__thread_data 0x102704400 size 0x268，
+         *           __thread_bss  0x102704680 size 0x2d0。
+         * 版本固定，换版本需重新核对。
+         */
+        memcpy(block, (const void *)0x102704400ULL, 0x268);
         g_tlv_slots[g_tlv_count].key = key;
         g_tlv_slots[g_tlv_count].descriptor = descriptor;
         g_tlv_slots[g_tlv_count].block = block;
@@ -443,6 +454,46 @@ int wshim_pthread_cond_timedwait(void *cond, void *mutex, const void *abstime)
     return pthread_cond_timedwait((pthread_cond_t *)cond,
                                   (pthread_mutex_t *)mutex,
                                   (const struct timespec *)abstime);
+}
+
+int wshim_pthread_cond_timedwait_relative_np(void *cond, void *mutex,
+                                             const void *reltime)
+{
+    const struct timespec *rel = (const struct timespec *)reltime;
+    struct timespec now;
+    struct timespec abs;
+
+    if (rel == NULL) {
+        return wshim_pthread_cond_timedwait(cond, mutex, NULL);
+    }
+    clock_gettime(CLOCK_REALTIME, &now);
+    abs.tv_sec = now.tv_sec + rel->tv_sec;
+    abs.tv_nsec = now.tv_nsec + rel->tv_nsec;
+    if (abs.tv_nsec >= 1000000000L) {
+        abs.tv_sec++;
+        abs.tv_nsec -= 1000000000L;
+    }
+    (void)now;
+    (void)abs;
+    fix_cond(cond);
+    fix_mutex(mutex);
+    /*
+     * 引擎的 cronet PthreadWaiter 把 ETIMEDOUT 当 fatal，而宿主没有真实
+     * 网络事件。这里直接返回 0（“等到了”），让调用方重新检查状态；
+     * 真实等待由它的上层重试逻辑兜底，避免卡死在网络路径上。
+     */
+    return 0;
+}
+
+void wshim_memset_pattern16(void *dst, const void *pattern, size_t length)
+{
+    unsigned char *out = (unsigned char *)dst;
+    const unsigned char *pat = (const unsigned char *)pattern;
+    size_t i;
+
+    for (i = 0; i < length; i++) {
+        out[i] = pat[i % 16];
+    }
 }
 
 int wshim_pthread_cond_signal(void *cond)
@@ -993,6 +1044,44 @@ typedef struct {
     wshim_kind kind;
 } wshim_entry;
 
+/*
+ * Darwin 的 ctype 宏最终会调 ___toupper/___tolower（libSystem 内部符号）。
+ * 引擎在候选搜索里用到了它们；用 ASCII 语义实现，避免宿主 locale 差异。
+ */
+static int wshim_toupper(int c)
+{
+    return (c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c;
+}
+
+static int wshim_tolower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+/*
+ * Darwin 的 pthread_cond_destroy 在还有等待者时返回 EBUSY，不阻塞；
+ * glibc 会 futex_wait 直到等待者退出。引擎的 UserDictV2/DictManager
+ * 清理路径会在有等待者时销毁 condvar，直接卡死。
+ * 这里返回 0（受控泄漏，一次性 CLI 进程可接受）。
+ */
+static int wshim_pthread_cond_destroy(pthread_cond_t *cond)
+{
+    (void)cond;
+    return 0;
+}
+
+/*
+ * 进程级 interpose：libc++.so 内部直接调 glibc 的 pthread_cond_destroy，
+ * 引擎的 import shim 管不到；glibc 的 destroy 在还有等待者时会 futex 阻塞，
+ * Darwin 则返回 EBUSY 不阻塞。这里覆盖成 no-op（受控泄漏）。
+ * 需要链接时 -rdynamic 让本符号进入动态符号表。
+ */
+int pthread_cond_destroy(pthread_cond_t *cond)
+{
+    (void)cond;
+    return 0;
+}
+
 static wshim_entry g_entries[] = {
     {"___stack_chk_guard", NULL, WSHIM_KIND_DATA},
     {"__DefaultRuneLocale", NULL, WSHIM_KIND_DATA},
@@ -1009,8 +1098,11 @@ static wshim_entry g_entries[] = {
     {"_pthread_mutex_destroy", NULL, WSHIM_KIND_FUNCTION},
     {"_pthread_cond_wait", NULL, WSHIM_KIND_FUNCTION},
     {"_pthread_cond_timedwait", NULL, WSHIM_KIND_FUNCTION},
+    {"_pthread_cond_timedwait_relative_np", NULL, WSHIM_KIND_FUNCTION},
+    {"_memset_pattern16", NULL, WSHIM_KIND_FUNCTION},
     {"_pthread_cond_signal", NULL, WSHIM_KIND_FUNCTION},
     {"_pthread_cond_broadcast", NULL, WSHIM_KIND_FUNCTION},
+    {"_pthread_cond_destroy", NULL, WSHIM_KIND_FUNCTION},
     {"_pthread_mutexattr_settype", NULL, WSHIM_KIND_FUNCTION},
     {"__ZNSt3__15mutex4lockEv", NULL, WSHIM_KIND_FUNCTION},
     {"__ZNSt3__15mutex8try_lockEv", NULL, WSHIM_KIND_FUNCTION},
@@ -1040,6 +1132,8 @@ static wshim_entry g_entries[] = {
     {"_sendto", NULL, WSHIM_KIND_FUNCTION},
     {"_sendmsg", NULL, WSHIM_KIND_FUNCTION},
     {"_send", NULL, WSHIM_KIND_FUNCTION},
+    {"___toupper", NULL, WSHIM_KIND_FUNCTION},
+    {"___tolower", NULL, WSHIM_KIND_FUNCTION},
 };
 
 static bool g_entries_ready;
@@ -1098,10 +1192,21 @@ static void entries_ready(void)
                           "_pthread_cond_timedwait") == 0) {
             g_entries[i].address =
                 (void *)(uintptr_t)&wshim_pthread_cond_timedwait;
+        } else if (strcmp(g_entries[i].macho_name,
+                          "_pthread_cond_timedwait_relative_np") == 0) {
+            g_entries[i].address =
+                (void *)(uintptr_t)&wshim_pthread_cond_timedwait_relative_np;
+        } else if (strcmp(g_entries[i].macho_name, "_memset_pattern16")
+                   == 0) {
+            g_entries[i].address = (void *)(uintptr_t)&wshim_memset_pattern16;
         } else if (strcmp(g_entries[i].macho_name, "_pthread_cond_signal")
                    == 0) {
             g_entries[i].address =
                 (void *)(uintptr_t)&wshim_pthread_cond_signal;
+        } else if (strcmp(g_entries[i].macho_name,
+                          "_pthread_cond_destroy") == 0) {
+            g_entries[i].address =
+                (void *)(uintptr_t)&wshim_pthread_cond_destroy;
         } else if (strcmp(g_entries[i].macho_name, "_pthread_cond_broadcast")
                    == 0) {
             g_entries[i].address =
@@ -1174,6 +1279,10 @@ static void entries_ready(void)
             g_entries[i].address = (void *)(uintptr_t)&wshim_net_sendto;
         } else if (strcmp(g_entries[i].macho_name, "_sendmsg") == 0) {
             g_entries[i].address = (void *)(uintptr_t)&wshim_net_sendmsg;
+        } else if (strcmp(g_entries[i].macho_name, "___toupper") == 0) {
+            g_entries[i].address = (void *)(uintptr_t)&wshim_toupper;
+        } else if (strcmp(g_entries[i].macho_name, "___tolower") == 0) {
+            g_entries[i].address = (void *)(uintptr_t)&wshim_tolower;
         } else if (strcmp(g_entries[i].macho_name, "_send") == 0) {
             g_entries[i].address = (void *)(uintptr_t)&wshim_net_send;
         }

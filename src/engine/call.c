@@ -476,6 +476,46 @@ int wcall_multi(uint64_t address, int nargs, const uint64_t *args,
                                                            args[4], args[5],
                                                            args[6], args[7]);
         break;
+    case 10:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4], args[5],
+                                                           args[6], args[7],
+                                                           args[8], args[9]);
+        break;
+    case 11:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4], args[5],
+                                                           args[6], args[7],
+                                                           args[8], args[9],
+                                                           args[10]);
+        break;
+    case 12:
+        result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t,
+                                                     uint64_t, uint64_t))
+                                       (uintptr_t)address)(args[0], args[1],
+                                                           args[2], args[3],
+                                                           args[4], args[5],
+                                                           args[6], args[7],
+                                                           args[8], args[9],
+                                                           args[10], args[11]);
+        break;
     default:
         result = (uint64_t)(uintptr_t)((uint64_t (*)(uint64_t, uint64_t,
                                                      uint64_t, uint64_t,

@@ -1,4 +1,5 @@
 #include "engine/init.h"
+#include "engine/required.h"
 
 #include "common/log.h"
 #include "common/util.h"
@@ -198,6 +199,18 @@ static const uint64_t g_required_initializers[] = {
     0x10116c210ULL,              /* mod_init #1630 */
     0x10116cbe0ULL,              /* mod_init #1631 */
     0x10116ee70ULL,              /* mod_init #1632 */
+    /* Rune 表的静态初始化：候选生成里的 Rune::Rune 依赖全局表
+     * 0x10273a870，不跑这个 ctor 会踩空指针。 */
+    0x100fbd440ULL,              /* __GLOBAL__sub_I_rune_graph_utils.cpp */
+    /* 全局 SyllableBuilderInput（0x1027055c0）的构造/注册；
+     * FeatureBuilder 遍历的链表头就在这里初始化。 */
+    0x100caa1f0ULL,              /* __GLOBAL__sub_I_syllable.cpp */
+    /* BitVecReversePinyinDict 的 rune→syllable 表基址（0x10272a490）
+     * 在这个 ctor 里构建；不跑它 LookUpSyllableByRune 会拿偏移当地址。 */
+    0x100a743c0ULL,              /* __GLOBAL__sub_I_bit_vec_reverse_pinyin_dict.cpp */
+    /* GetNNLMParams 按 InputScene 查的四张 unordered_map；
+     * 不跑这个 ctor 会 std::out_of_range("key not found") → fatal。 */
+    0x1011a03e0ULL,              /* __GLOBAL__sub_I_nnlm_params.cpp */
 };
 
 static int run_required_list(const wmacho *macho, const uint8_t *raw,
@@ -579,6 +592,14 @@ static int run_required_initializers(const wmacho *macho)
         if (list_ret != WERR_OK) {
             return list_ret;
         }
+        /*
+         * 默认就跑核心 TU 的静态构造器（rune/syllable/bitvec/nnlm 等）；
+         * WETYPE_CORE_CTORS=0 仅用于回退对比。
+         */
+        if (getenv("WETYPE_CORE_CTORS") == NULL
+            || strcmp(getenv("WETYPE_CORE_CTORS"), "0") != 0) {
+            wengine_run_core_initializers();
+        }
         g_ctors_mode = "safe";
         g_ctors_executed = sizeof(g_required_initializers)
                            / sizeof(g_required_initializers[0]);
@@ -679,10 +700,22 @@ static int run_required_initializers(const wmacho *macho)
     return WERR_OK;
 }
 
+static const void *g_last_config;
+
+const void *wengine_last_config(void)
+{
+    return g_last_config;
+}
+
 int wengine_initialize(const wmacho *macho, const char *engine_path,
                        wengine_init_result *out)
 {
-    wengine_config config;
+    /*
+     * 配置必须活到进程结束：引擎的全局槽 0x10273f668 保存的是这个
+     * 指针，initialize 返回后仍会被 config 服务/会话创建读到。放在
+     * 栈上会变成悬垂指针（S06c 实测会话路径会踩它）。
+     */
+    static wengine_config config;
     uint64_t address = 0;
     int rc;
     int raw = 0;
@@ -731,6 +764,7 @@ int wengine_initialize(const wmacho *macho, const char *engine_path,
         return rc;
     }
 
+    g_last_config = &config;
     rc = wcall_int_arg(address, &config, &raw);
     if (rc == WERR_CALL) {
         return rc;

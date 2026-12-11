@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S06 固定验收脚本（由 lead 维护，实现者不得修改）
+# S06c 固定验收脚本（由 lead 维护，实现者不得修改）
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APP="${WETYPE_APP:-/home/x/文档/wetype-core-3.0.2.689/WeType.app}"
@@ -54,4 +54,4 @@ else
     ok "strace 不可用，跳过网络断言"
 fi
 
-echo "S06 PASS"
+echo "S06c PASS"

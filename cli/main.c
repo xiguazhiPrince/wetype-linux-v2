@@ -880,6 +880,12 @@ static void print_register_snapshot(const wcall_fault *fault)
             fault->rdi, fault->rbp, fault->rsp, fault->r8, fault->r9,
             fault->r10, fault->r11, fault->r12, fault->r13, fault->r14,
             fault->r15);
+    if (fault->rsp != 0 && wcall_readable_span(fault->rsp, 8) >= 8) {
+        uint64_t ret = 0;
+
+        memcpy(&ret, (const void *)(uintptr_t)fault->rsp, sizeof(ret));
+        fprintf(stderr, "RET  *(rsp)=0x%016" PRIx64 "\n", ret);
+    }
 }
 
 /*
@@ -1070,6 +1076,7 @@ typedef struct {
     char name[256];
     int32_t type;
     int32_t dict_type;
+    int32_t version;
     bool is_cell;
 } index_dict;
 
@@ -1204,11 +1211,14 @@ static size_t parse_index_json(const char *path, index_dict *out, size_t max)
             break;
         }
         memset(&entry, 0, sizeof(entry));
+        entry.version = 0;
         if (index_string_field(begin, end, "\"name\"", entry.name,
                                sizeof(entry.name))
             && index_int_field(begin, end, "\"type\"", &entry.type)
             && index_int_field(begin, end, "\"dict_type\"",
                                &entry.dict_type)
+            && index_int_field(begin, end, "\"version\"",
+                               &entry.version)
             && index_bool_field(begin, end, "\"is_cell\"", &entry.is_cell)) {
             out[count++] = entry;
         }
@@ -1359,11 +1369,11 @@ static int run_dicts(const options *opt)
         entries[entry_count].fd_or_null = 0;
         entries[entry_count].path = paths[entry_count];
         entries[entry_count].id = index_entries[i].type;
-        entries[entry_count].dict_type = index_entries[i].dict_type;
+        entries[entry_count].version = index_entries[i].version;
         loaded_from[entry_count] = i;
-        wlog_info("phase=dicts dict=\"%s\" type=0x%x dict_type=%d",
+        wlog_info("phase=dicts dict=\"%s\" type=0x%x version=%d",
                   paths[entry_count], (unsigned)index_entries[i].type,
-                  index_entries[i].dict_type);
+                  index_entries[i].version);
         entry_count++;
     }
     if (entry_count == 0) {

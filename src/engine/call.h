@@ -83,7 +83,7 @@ int wcall_int_arg(uint64_t address, void *arg, int *out_ret);
  *
  * 返回 WERR_OK / WERR_INPUT / WERR_CALL（信号细节见 wcall_last_fault）。
  */
-#define WCALL_MAX_ARGS 9
+#define WCALL_MAX_ARGS 12
 int wcall_multi(uint64_t address, int nargs, const uint64_t *args,
                 uint64_t *out_rax);
 

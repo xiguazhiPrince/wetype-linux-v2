@@ -28,6 +28,9 @@ WETYPE_SRCS := \
 	src/image/bind.c \
 	src/engine/call.c \
 	src/engine/init.c \
+	src/engine/patch.c \
+	src/engine/loop.c \
+	src/engine/required.c \
 	src/engine/session.c \
 	src/engine/type.c \
 	src/shim/resolver.c \
