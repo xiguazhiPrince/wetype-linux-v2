@@ -339,6 +339,8 @@ if IBus is not None:
             self._cursor = 0
             # 每页候选数：默认沿用微信输入法的 5，连上宿主后读配置覆盖。
             self._page_size = DEFAULT_PAGE_SIZE
+            # 预编辑内的光标位置（0..len(_preedit)）：左右键用它编辑。
+            self._caret = 0
             # Shift 轻按切换中/英：英文态所有按键直接交给应用。
             self._english = False
             self._shift_pressed_at = 0.0
@@ -410,7 +412,7 @@ if IBus is not None:
         def _update_display(self):
             self.update_preedit_text(
                 IBus.Text.new_from_string(self._preedit),
-                len(self._preedit),
+                max(0, min(self._caret, len(self._preedit))),
                 bool(self._preedit),
             )
             if not self._candidates:
@@ -457,6 +459,40 @@ if IBus is not None:
             self.commit_text(IBus.Text.new_from_string(text))
             return True
 
+        def _apply_text(self, text, caret=None):
+            """把引擎会话改写成 text（复位后整串重打）。
+
+            宿主只支持"追加一个字符"和"复位"，所以在中间插入/删除只能
+            复位后把整串重打一遍。拼音串很短（一般 <20），实测 1~3ms。
+            """
+            if caret is None:
+                caret = len(text)
+            self._reset_host()
+            self._preedit = ""
+            self._candidates = []
+            self._cursor = 0
+            self._caret = 0
+            self._clear_display()
+            if not text:
+                return True
+            if not self._ensure_session():
+                return True
+            response = None
+            for ch in text:
+                try:
+                    response = self._client.key(ch)
+                except (OSError, HostError) as error:
+                    debug("重打失败，降级: %s", error)
+                    self._drop_session(backoff=True)
+                    self._clear_display()
+                    return True
+            self._preedit = (response or {}).get("preedit") or text
+            self._candidates = candidate_texts(response or {})
+            self._cursor = 0
+            self._caret = min(caret, len(self._preedit))
+            self._update_display()
+            return True
+
         def _backspace(self):
             """退格删除最后一个字母。
 
@@ -470,29 +506,9 @@ if IBus is not None:
                 self._cursor = 0
                 self._clear_display()
                 return True
-            remaining = self._preedit[:-1]
-            self._reset_host()
-            self._preedit = ""
-            self._candidates = []
-            self._cursor = 0
-            self._clear_display()
-            if not remaining:
-                return True
-            if not self._ensure_session():
-                return True
-            response = None
-            for ch in remaining:
-                try:
-                    response = self._client.key(ch)
-                except (OSError, HostError) as error:
-                    debug("退格重打失败，降级: %s", error)
-                    self._drop_session(backoff=True)
-                    self._clear_display()
-                    return True
-            self._preedit = (response or {}).get("preedit") or remaining
-            self._candidates = candidate_texts(response or {})
-            self._cursor = 0
-            self._update_display()
+            if self._caret > 0:
+                text = self._preedit[: self._caret - 1] + self._preedit[self._caret :]
+                return self._apply_text(text, self._caret - 1)
             return True
 
         def _page(self, direction):
@@ -593,6 +609,39 @@ if IBus is not None:
 
             character = keyval_character(IBus, keyval)
             if not character:
+                # 组合中接管方向键，避免把应用里的光标挪走（实机踩到）。
+                if self._preedit or self._candidates:
+                    if keyval == IBus.KEY_Left and self._caret > 0:
+                        self._caret -= 1
+                        self._update_display()
+                        return True
+                    if keyval == IBus.KEY_Right and self._caret < len(self._preedit):
+                        self._caret += 1
+                        self._update_display()
+                        return True
+                    if keyval == IBus.KEY_Home:
+                        self._caret = 0
+                        self._update_display()
+                        return True
+                    if keyval == IBus.KEY_End:
+                        self._caret = len(self._preedit)
+                        self._update_display()
+                        return True
+                    if keyval == IBus.KEY_Delete and self._caret < len(self._preedit):
+                        text = self._preedit[: self._caret] + self._preedit[self._caret + 1 :]
+                        return self._apply_text(text, self._caret)
+                    if keyval == IBus.KEY_Up:
+                        if self._candidates:
+                            return self._page(-1)
+                        return True
+                    if keyval == IBus.KEY_Down:
+                        if self._candidates:
+                            return self._page(1)
+                        return True
+                    if keyval in (IBus.KEY_Left, IBus.KEY_Right,
+                                  IBus.KEY_Home, IBus.KEY_End,
+                                  IBus.KEY_Delete, IBus.KEY_Up, IBus.KEY_Down):
+                        return True
                 return False
 
             # 数字 1..9：选对应候选。用 keyval_to_unicode 同时覆盖小键盘。
@@ -633,6 +682,10 @@ if IBus is not None:
             # 其余可打印 ASCII 交给宿主。
             if not 0x20 <= ord(character) <= 0x7E:
                 return False
+            if self._caret < len(self._preedit):
+                # 光标在中间：插入到光标处再整串重打。
+                text = self._preedit[: self._caret] + character + self._preedit[self._caret :]
+                return self._apply_text(text, self._caret + 1)
             if not self._ensure_session():
                 return False
             try:
@@ -645,6 +698,7 @@ if IBus is not None:
             self._preedit = response.get("preedit") or ""
             self._candidates = candidate_texts(response)
             self._cursor = 0
+            self._caret = len(self._preedit)
             self._update_display()
             return True
 
