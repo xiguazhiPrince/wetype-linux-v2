@@ -1,6 +1,7 @@
 #include "fcitx5/engine.h"
 
 #include <fcitx-utils/keysym.h>
+#include <fcitx-utils/log.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
@@ -106,11 +107,114 @@ WetypeEngine::WetypeEngine(fcitx::Instance *instance)
 {
     instance_->inputContextManager().registerProperty("wetype-state",
                                                       &factory_);
+    /*
+     * 插件启动时先按默认值/已加载的配置推一次。AddonManager 随后会用磁盘
+     * 上的 RawConfig 调 setConfig()，那时再推一次真实值。
+     */
+    syncConfigToHost("startup");
 }
 
 WetypeEngine::~WetypeEngine()
 {
+    if (configClient_ != nullptr) {
+        wclient_free(configClient_);
+        configClient_ = nullptr;
+    }
     factory_.unregister();
+}
+
+const fcitx::Configuration *WetypeEngine::getConfig() const
+{
+    return &config_;
+}
+
+void WetypeEngine::setConfig(const fcitx::RawConfig &config)
+{
+    config_.load(config, true);
+    configSynced_ = false;
+    syncConfigToHost("config-change");
+}
+
+std::string WetypeEngine::configRequest() const
+{
+    const auto flag = [](bool value) { return value ? "true" : "false"; };
+    std::string request = "{\"op\":\"config_set\",\"fuzzy\":{";
+
+    request += "\"zh_z\":";
+    request += flag(config_.fuzzyZhZ.value());
+    request += ",\"ch_c\":";
+    request += flag(config_.fuzzyChC.value());
+    request += ",\"sh_s\":";
+    request += flag(config_.fuzzyShS.value());
+    request += ",\"nl\":";
+    request += flag(config_.fuzzyNL.value());
+    request += ",\"an_ang\":";
+    request += flag(config_.fuzzyAnAng.value());
+    request += ",\"en_eng\":";
+    request += flag(config_.fuzzyEnEng.value());
+    request += ",\"in_ing\":";
+    request += flag(config_.fuzzyInIng.value());
+    request += ",\"hui_fei\":";
+    request += flag(config_.fuzzyHuiFei.value());
+    request += ",\"huang_wang\":";
+    request += flag(config_.fuzzyHuangWang.value());
+    request += "},\"page_size\":";
+    request += std::to_string(config_.candidatePageSize.value());
+    request += ",\"phrases\":";
+    request += flag(config_.phrasesEnabled.value());
+    request += ",\"clipboard\":";
+    request += flag(config_.clipboardEnabled.value());
+    request += "}";
+    return request;
+}
+
+void WetypeEngine::syncConfigToHost(const char *reason)
+{
+    if (configSynced_) {
+        return;
+    }
+    if (configClient_ == nullptr) {
+        configClient_ = wclient_new();
+        if (configClient_ == nullptr) {
+            FCITX_WARN() << "wetype: 无法分配配置下发客户端";
+            return;
+        }
+        /* 配置只是尽力同步：宿主不在时不要卡住输入法。 */
+        wclient_set_timeout(configClient_, 1000);
+    }
+    if (!wclient_connected(configClient_)) {
+        char error[256] = "";
+
+        if (wclient_connect(configClient_, socketPath().c_str(), error,
+                            sizeof(error))
+            != 0) {
+            FCITX_WARN() << "wetype: 配置未下发（" << reason
+                         << "）：无法连接宿主: " << error;
+            return;
+        }
+    }
+    {
+        const std::string request = configRequest();
+        char response[1024] = "";
+        char error[256] = "";
+
+        if (wclient_request(configClient_, request.c_str(), response,
+                            sizeof(response), error, sizeof(error))
+                != 0
+            || std::strstr(response, "\"ok\":true") == nullptr) {
+            FCITX_WARN() << "wetype: 配置未下发（" << reason << "）："
+                         << (error[0] != '\0' ? error : "宿主返回失败");
+            /*
+             * 断开连接，下次（输入或配置变化时）重新连；不断开的话
+             * wclient_connected() 会一直返回 true，请求写进已损坏的
+             * 连接也不会触发重连。
+             */
+            wclient_disconnect(configClient_);
+            return;
+        }
+    }
+    configSynced_ = true;
+    FCITX_INFO() << "wetype: 配置已下发（" << reason << "）";
 }
 
 std::vector<fcitx::InputMethodEntry> WetypeEngine::listInputMethods()
@@ -137,7 +241,7 @@ void WetypeEngine::updateUI(fcitx::InputContext *inputContext,
     inputContext->inputPanel().setPreedit(preedit);
 
     auto candidateList = std::make_unique<fcitx::CommonCandidateList>();
-    candidateList->setPageSize(10);
+    candidateList->setPageSize(config_.candidatePageSize.value());
     for (const auto &text : state->candidates) {
         candidateList->append(
             std::make_unique<WetypeCandidateWord>(fcitx::Text(text), this,
@@ -228,6 +332,10 @@ void WetypeEngine::keyEvent(const fcitx::InputMethodEntry &entry,
     }
     if (!state->ensureConnected()) {
         return;
+    }
+    if (!configSynced_) {
+        /* 宿主可能比 fcitx5 晚启动；首次输入时补一次下发。 */
+        syncConfigToHost("session");
     }
     const bool composing = !state->preedit.empty();
 

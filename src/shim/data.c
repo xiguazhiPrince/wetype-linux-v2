@@ -449,6 +449,14 @@ int wshim_pthread_cond_wait(void *cond, void *mutex)
 
 int wshim_pthread_cond_timedwait(void *cond, void *mutex, const void *abstime)
 {
+    if (abstime == NULL) {
+        /*
+         * Darwin 的 pthread_cond_timedwait 传 NULL abstime 等价无限等待。
+         * glibc 的实现标注了 nonnull，这里显式改走 pthread_cond_wait，
+         * 既保持语义也避免“把可能为 NULL 的指针传进 nonnull 参数”。
+         */
+        return wshim_pthread_cond_wait(cond, mutex);
+    }
     fix_cond(cond);
     fix_mutex(mutex);
     return pthread_cond_timedwait((pthread_cond_t *)cond,
@@ -554,6 +562,83 @@ int wshim_std_mutex_unlock(void *mutex)
 {
     fix_mutex(mutex);
     return pthread_mutex_unlock((pthread_mutex_t *)mutex);
+}
+
+/* ------------------------------------------------------------------ */
+/* Darwin std::condition_variable 静态初始化器                          */
+/*                                                                     */
+/* 引擎用 macOS libc++ 头文件编译，构造 std::condition_variable 时内联的  */
+/* 初始化器写入 Darwin 的 PTHREAD_COND_INITIALIZER（0x3CB0B1BB）。真正   */
+/* 执行 wait/notify 的是宿主 Linux libc++16，它把这块内存直接交给 glibc  */
+/* 的 pthread_cond_*；glibc 把签名当成状态字，可能丢失唤醒。S11 打开     */
+/* 模糊音后引擎异步线程池任务变多，会稳定撞上（AsyncTaskWrapper::Wait    */
+/* 永久等不到任务完成）。与 std::mutex 的处理一致：把导入的             */
+/* std::condition_variable 方法换成包装函数，先清零 Darwin 签名，再按   */
+/* Linux libc++ 的语义直接调用 pthread_cond_*（std::condition_variable  */
+/* 本来就只是 pthread_cond_t 的薄包装，避开 dlsym 解析宿主实现）。        */
+/* ------------------------------------------------------------------ */
+/*
+ * std::__1::unique_lock<std::__1::mutex> 的布局：第一个成员是指向 mutex
+ * 的指针（ABI 稳定）。wait 需要的是这个 mutex，而不是 unique_lock 本身。
+ */
+static pthread_mutex_t *wshim_unique_lock_mutex(void *lock)
+{
+    return lock != NULL ? (pthread_mutex_t *)(*(void **)lock) : NULL;
+}
+
+void wshim_std_cond_wait(void *cond, void *lock)
+{
+    pthread_mutex_t *mutex = wshim_unique_lock_mutex(lock);
+
+    if (cond == NULL || mutex == NULL) {
+        return;
+    }
+    fix_cond(cond);
+    fix_mutex(mutex);
+    (void)pthread_cond_wait((pthread_cond_t *)cond, mutex);
+}
+
+bool wshim_std_cond_timed_wait(void *cond, void *lock, int64_t timeout)
+{
+    pthread_mutex_t *mutex = wshim_unique_lock_mutex(lock);
+    struct timespec deadline;
+    int rc;
+
+    if (cond == NULL || mutex == NULL) {
+        return false;
+    }
+    fix_cond(cond);
+    fix_mutex(mutex);
+    /*
+     * 引擎传入的是 time_point<system_clock, nanoseconds>，即 Unix epoch
+     * 起的纳秒数；pthread_cond_timedwait 默认 CLOCK_REALTIME，直接换算。
+     */
+    deadline.tv_sec = (time_t)(timeout / 1000000000LL);
+    deadline.tv_nsec = (long)(timeout % 1000000000LL);
+    if (deadline.tv_nsec < 0) {
+        deadline.tv_sec -= 1;
+        deadline.tv_nsec += 1000000000L;
+    }
+    rc = pthread_cond_timedwait((pthread_cond_t *)cond, mutex, &deadline);
+    return rc == 0;
+}
+
+void wshim_std_cond_notify_one(void *cond)
+{
+    fix_cond(cond);
+    (void)pthread_cond_signal((pthread_cond_t *)cond);
+}
+
+void wshim_std_cond_notify_all(void *cond)
+{
+    fix_cond(cond);
+    (void)pthread_cond_broadcast((pthread_cond_t *)cond);
+}
+
+void wshim_std_cond_destroy(void *cond)
+{
+    fix_cond(cond);
+    (void)pthread_cond_destroy((pthread_cond_t *)cond);
 }
 
 /*
@@ -1110,6 +1195,17 @@ static wshim_entry g_entries[] = {
     {"__ZNSt3__115recursive_mutex4lockEv", NULL, WSHIM_KIND_FUNCTION},
     {"__ZNSt3__115recursive_mutex8try_lockEv", NULL, WSHIM_KIND_FUNCTION},
     {"__ZNSt3__115recursive_mutex6unlockEv", NULL, WSHIM_KIND_FUNCTION},
+    {"__ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE",
+     NULL, WSHIM_KIND_FUNCTION},
+    {"__ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5"
+     "mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_"
+     "5ratioILl1ELl1000000000EEEEEEE",
+     NULL, WSHIM_KIND_FUNCTION},
+    {"__ZNSt3__118condition_variable10notify_oneEv", NULL,
+     WSHIM_KIND_FUNCTION},
+    {"__ZNSt3__118condition_variable10notify_allEv", NULL,
+     WSHIM_KIND_FUNCTION},
+    {"__ZNSt3__118condition_variableD1Ev", NULL, WSHIM_KIND_FUNCTION},
     {"____chkstk_darwin", NULL, WSHIM_KIND_FUNCTION},
     {"_stat$INODE64", NULL, WSHIM_KIND_FUNCTION},
     {"_lstat$INODE64", NULL, WSHIM_KIND_FUNCTION},
@@ -1231,6 +1327,31 @@ static void entries_ready(void)
                              "__ZNSt3__115recursive_mutex8try_lockEv") == 0) {
             g_entries[i].address =
                 (void *)(uintptr_t)&wshim_std_mutex_try_lock;
+        } else if (strcmp(g_entries[i].macho_name,
+                          "__ZNSt3__118condition_variable4waitERNS_11unique_"
+                          "lockINS_5mutexEEE") == 0) {
+            g_entries[i].address = (void *)(uintptr_t)&wshim_std_cond_wait;
+        } else if (strcmp(g_entries[i].macho_name,
+                          "__ZNSt3__118condition_variable15__do_timed_waitERN"
+                          "S_11unique_lockINS_5mutexEEENS_6chrono10time_point"
+                          "INS5_12system_clockENS5_8durationIxNS_5ratioILl1EL"
+                          "l1000000000EEEEEEE") == 0) {
+            g_entries[i].address =
+                (void *)(uintptr_t)&wshim_std_cond_timed_wait;
+        } else if (strcmp(g_entries[i].macho_name,
+                          "__ZNSt3__118condition_variable10notify_oneEv")
+                   == 0) {
+            g_entries[i].address =
+                (void *)(uintptr_t)&wshim_std_cond_notify_one;
+        } else if (strcmp(g_entries[i].macho_name,
+                          "__ZNSt3__118condition_variable10notify_allEv")
+                   == 0) {
+            g_entries[i].address =
+                (void *)(uintptr_t)&wshim_std_cond_notify_all;
+        } else if (strcmp(g_entries[i].macho_name,
+                          "__ZNSt3__118condition_variableD1Ev") == 0) {
+            g_entries[i].address =
+                (void *)(uintptr_t)&wshim_std_cond_destroy;
         } else if (strcmp(g_entries[i].macho_name, "____chkstk_darwin")
                    == 0) {
             g_entries[i].address = (void *)(uintptr_t)&wshim_chkstk_darwin;

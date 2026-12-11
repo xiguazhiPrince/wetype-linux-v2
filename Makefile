@@ -38,6 +38,7 @@ WETYPE_SRCS := \
 	src/engine/session.c \
 	src/engine/type.c \
 	src/client/client.c \
+	src/host/config.c \
 	src/host/engine.c \
 	src/host/protocol.c \
 	src/host/server.c \
@@ -52,8 +53,10 @@ WETYPE_DEPS := $(WETYPE_OBJS:.o=.d)
 
 FCITX5_CFLAGS := $(shell pkg-config --cflags Fcitx5Core 2>/dev/null)
 FCITX5_LIBS := $(shell pkg-config --libs Fcitx5Core 2>/dev/null)
+FCITX5CONFIG_CFLAGS := $(shell pkg-config --cflags Fcitx5Config 2>/dev/null)
+FCITX5CONFIG_LIBS := $(shell pkg-config --libs Fcitx5Config 2>/dev/null)
 
-.PHONY: all check unit accept inspect clean wetype fcitx5
+.PHONY: all check unit accept inspect clean wetype fcitx5 test-config
 
 all: check
 
@@ -62,7 +65,7 @@ wetype: build/wetype build/fcitx5/wetype.so
 fcitx5: build/fcitx5/wetype.so
 
 build/fcitx5/wetype.so: src/fcitx5/addon.cpp src/fcitx5/engine.cpp \
-		src/fcitx5/engine.h src/client/client.h \
+		src/fcitx5/engine.h src/fcitx5/config.h src/client/client.h \
 		build/fcitx5/client.o data/wetype.conf
 	@mkdir -p $(dir $@)
 	@if [ -z "$(FCITX5_LIBS)" ]; then \
@@ -77,6 +80,17 @@ build/fcitx5/wetype.so: src/fcitx5/addon.cpp src/fcitx5/engine.cpp \
 build/fcitx5/client.o: src/client/client.c src/client/client.h
 	@mkdir -p $(dir $@)
 	$(CC) $(WETYPE_CPPFLAGS) $(WETYPE_CFLAGS) -fPIC -c -o $@ $<
+
+build/tests/test-config: src/fcitx5/config_test.cpp src/fcitx5/config.h
+	@mkdir -p $(dir $@)
+	@if [ -z "$(FCITX5CONFIG_LIBS)" ]; then \
+		echo "错误：缺少 fcitx5 配置库（pkg-config Fcitx5Config）" >&2; \
+		exit 1; \
+	fi
+	$(CXX) $(WETYPE_CXXFLAGS) -std=c++20 -Isrc $(FCITX5CONFIG_CFLAGS) \
+		-o $@ src/fcitx5/config_test.cpp $(FCITX5CONFIG_LIBS)
+
+test-config: build/tests/test-config
 
 build/wetype: $(WETYPE_OBJS)
 	@mkdir -p $(dir $@)

@@ -53,6 +53,27 @@ void wsession_config_init(wsession_config *config)
     (void)zero;
 }
 
+bool wsession_config_set_fuzzy(wsession_config *config, wsession_fuzzy option,
+                               bool enabled)
+{
+    if (config == NULL || (int)option < 0
+        || (int)option >= WSESSION_FUZZY_COUNT) {
+        return false;
+    }
+    config->extra_option[5 + (size_t)option] = enabled ? 1 : 0;
+    return true;
+}
+
+bool wsession_config_get_fuzzy(const wsession_config *config,
+                               wsession_fuzzy option)
+{
+    if (config == NULL || (int)option < 0
+        || (int)option >= WSESSION_FUZZY_COUNT) {
+        return false;
+    }
+    return config->extra_option[5 + (size_t)option] != 0;
+}
+
 typedef struct {
     const char *symbol;
     size_t offset;

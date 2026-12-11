@@ -1,5 +1,7 @@
 #include "host/protocol.h"
 
+#include "host/config.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -189,10 +191,151 @@ static const char *parse_number(const char *p, long *out)
     return end;
 }
 
+/* 跳过任意 JSON 值（未知字段用；嵌套深度有上限，防畸形输入）。 */
+static const char *skip_json_value(const char *p, int depth)
+{
+    p = skip_ws(p);
+    if (p == NULL || depth > 32) {
+        return NULL;
+    }
+    if (*p == '"') {
+        return parse_string(p, NULL, 0, NULL);
+    }
+    if (*p == '{') {
+        p = skip_ws(p + 1);
+        if (*p == '}') {
+            return p + 1;
+        }
+        for (;;) {
+            p = parse_string(p, NULL, 0, NULL);
+            if (p == NULL) {
+                return NULL;
+            }
+            p = skip_ws(p);
+            if (*p != ':') {
+                return NULL;
+            }
+            p = skip_json_value(p + 1, depth + 1);
+            if (p == NULL) {
+                return NULL;
+            }
+            p = skip_ws(p);
+            if (*p == ',') {
+                p = skip_ws(p + 1);
+                continue;
+            }
+            if (*p == '}') {
+                return p + 1;
+            }
+            return NULL;
+        }
+    }
+    if (*p == '[') {
+        p = skip_ws(p + 1);
+        if (*p == ']') {
+            return p + 1;
+        }
+        for (;;) {
+            p = skip_json_value(p, depth + 1);
+            if (p == NULL) {
+                return NULL;
+            }
+            p = skip_ws(p);
+            if (*p == ',') {
+                p = skip_ws(p + 1);
+                continue;
+            }
+            if (*p == ']') {
+                return p + 1;
+            }
+            return NULL;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0) {
+        return p + 4;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        return p + 5;
+    }
+    if (strncmp(p, "null", 4) == 0) {
+        return p + 4;
+    }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        long ignored = 0;
+
+        return parse_number(p, &ignored);
+    }
+    return NULL;
+}
+
+/*
+ * S11：config_set 的 fuzzy 对象。键用 host/config.c 里的规范名或别名；
+ * 未知键按「忽略未知配置」处理（与 fcitx5 配置反序列化一致），值不是
+ * bool 才算非法 JSON。
+ */
+static const char *parse_fuzzy_object(const char *p, whost_request *request)
+{
+    p = skip_ws(p + 1);
+    if (*p == '}') {
+        return p + 1;
+    }
+    for (;;) {
+        char key[64];
+        size_t key_length = 0;
+        bool value;
+        int index;
+
+        p = parse_string(p, key, sizeof(key), &key_length);
+        if (p == NULL || key_length >= sizeof(key)) {
+            return NULL;
+        }
+        p = skip_ws(p);
+        if (*p != ':') {
+            return NULL;
+        }
+        p = skip_ws(p + 1);
+        if (strncmp(p, "true", 4) == 0) {
+            value = true;
+            p += 4;
+        } else if (strncmp(p, "false", 5) == 0) {
+            value = false;
+            p += 5;
+        } else {
+            return NULL;
+        }
+        index = whost_fuzzy_option_index(key);
+        if (index >= 0) {
+            /* request 的数组按 wsession_fuzzy 枚举下标存，不按表下标。 */
+            wsession_fuzzy option = whost_fuzzy_options[index].option;
+
+            request->fuzzy[option] = value;
+            request->has_fuzzy[option] = true;
+        }
+        p = skip_ws(p);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+            continue;
+        }
+        if (*p == '}') {
+            return p + 1;
+        }
+        return NULL;
+    }
+}
+
 static const char *parse_value(const char *p, const char *key,
                                whost_request *request)
 {
     p = skip_ws(p);
+    if (*p == '{') {
+        if (strcmp(key, "fuzzy") == 0) {
+            return parse_fuzzy_object(p, request);
+        }
+        return skip_json_value(p, 0);
+    }
+    if (*p == '[') {
+        return skip_json_value(p, 0);
+    }
     if (*p == '"') {
         char *out = NULL;
         size_t capacity = 0;
@@ -227,6 +370,12 @@ static const char *parse_value(const char *p, const char *key,
         if (strcmp(key, "value") == 0) {
             request->value = 1;
             request->has_value = true;
+        } else if (strcmp(key, "phrases") == 0) {
+            request->phrases = true;
+            request->has_phrases = true;
+        } else if (strcmp(key, "clipboard") == 0) {
+            request->clipboard = true;
+            request->has_clipboard = true;
         }
         return p + 4;
     }
@@ -234,6 +383,12 @@ static const char *parse_value(const char *p, const char *key,
         if (strcmp(key, "value") == 0) {
             request->value = 0;
             request->has_value = true;
+        } else if (strcmp(key, "phrases") == 0) {
+            request->phrases = false;
+            request->has_phrases = true;
+        } else if (strcmp(key, "clipboard") == 0) {
+            request->clipboard = false;
+            request->has_clipboard = true;
         }
         return p + 5;
     }
@@ -259,6 +414,9 @@ static const char *parse_value(const char *p, const char *key,
         } else if (strcmp(key, "limit") == 0) {
             request->limit = number;
             request->has_limit = true;
+        } else if (strcmp(key, "page_size") == 0) {
+            request->page_size = number;
+            request->has_page_size = true;
         }
         return p;
     }

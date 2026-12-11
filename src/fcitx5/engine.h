@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "client/client.h"
+#include "fcitx5/config.h"
 
 namespace wetype_fcitx5 {
 
@@ -42,6 +43,10 @@ public:
     void deactivate(const fcitx::InputMethodEntry &entry,
                     fcitx::InputContextEvent &event) override;
 
+    /* fcitx5 配置页通过这两个入口读写 WetypeConfig。 */
+    const fcitx::Configuration *getConfig() const override;
+    void setConfig(const fcitx::RawConfig &config) override;
+
     /* 候选窗点击选词时由 CandidateWord::select 调用。 */
     void commitByText(fcitx::InputContext *inputContext,
                       const std::string &text);
@@ -56,6 +61,14 @@ private:
     void clearState(fcitx::InputContext *inputContext, SessionState *state);
     void commit(fcitx::InputContext *inputContext, SessionState *state,
                 const std::string &text);
+
+    /* S11：把 WetypeConfig 用 config_set 推给宿主；失败只告警。 */
+    std::string configRequest() const;
+    void syncConfigToHost(const char *reason);
+
+    WetypeConfig config_;
+    wclient *configClient_ = nullptr;
+    bool configSynced_ = false;
 };
 
 /* 候选词：点击时回调引擎完成上屏。 */

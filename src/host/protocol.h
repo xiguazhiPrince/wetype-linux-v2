@@ -30,6 +30,15 @@ typedef struct {
     bool has_trigger;
     long limit;
     bool has_limit;
+    /* S11 config_set：fuzzy 对象、page_size、phrases、clipboard。 */
+    bool fuzzy[WSESSION_FUZZY_COUNT];
+    bool has_fuzzy[WSESSION_FUZZY_COUNT];
+    long page_size;
+    bool has_page_size;
+    bool phrases;
+    bool has_phrases;
+    bool clipboard;
+    bool has_clipboard;
     bool too_large;   /* 字符串字段超出容量，响应应报 field too long */
 } whost_request;
 

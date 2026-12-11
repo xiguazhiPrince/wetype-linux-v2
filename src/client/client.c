@@ -14,6 +14,7 @@
 
 struct wclient {
     int fd;
+    int timeout_ms;
     char buffer[WCLIENT_LINE_CAP];
     size_t used;
 };
@@ -307,6 +308,7 @@ wclient *wclient_new(void)
 
     if (client != NULL) {
         client->fd = -1;
+        client->timeout_ms = 20000;
     }
     return client;
 }
@@ -346,13 +348,53 @@ int wclient_connect(wclient *client, const char *socket_path, char *error,
         client->fd = -1;
         return -1;
     }
-    timeout.tv_sec = 20;
-    timeout.tv_usec = 0;
+    timeout.tv_sec = client->timeout_ms / 1000;
+    timeout.tv_usec = (client->timeout_ms % 1000) * 1000;
     setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                sizeof(timeout));
     setsockopt(client->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
                sizeof(timeout));
     client->used = 0;
+    return 0;
+}
+
+void wclient_set_timeout(wclient *client, int timeout_ms)
+{
+    if (client == NULL) {
+        return;
+    }
+    client->timeout_ms = timeout_ms > 0 ? timeout_ms : 20000;
+}
+
+int wclient_request(wclient *client, const char *request, char *response,
+                    size_t response_cap, char *error, size_t error_cap)
+{
+    char *line;
+    size_t length;
+
+    if (!wclient_connected(client)) {
+        set_error(error, error_cap, "not connected");
+        return -1;
+    }
+    if (request == NULL || response == NULL || response_cap == 0) {
+        set_error(error, error_cap, "invalid arguments");
+        return -1;
+    }
+    if (send_all(client, request, strlen(request)) != 0
+        || send_all(client, "\n", 1) != 0) {
+        set_error(error, error_cap, "write failed");
+        return -1;
+    }
+    line = read_line(client, error, error_cap);
+    if (line == NULL) {
+        return -1;
+    }
+    length = strlen(line);
+    if (length >= response_cap) {
+        set_error(error, error_cap, "response too long");
+        return -1;
+    }
+    memcpy(response, line, length + 1);
     return 0;
 }
 

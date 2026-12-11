@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "engine/session.h"
+#include "host/config.h"
 #include "macho/macho.h"
 #include "store/store.h"
 
@@ -43,6 +44,7 @@ struct whost_engine {
     size_t session_count;
     uint64_t next_session_id;
     whost_session *active;
+    whost_config config;    /* S11：输入选项，默认值在 engine_init 里设置 */
 };
 
 /* host-worker（引擎子进程）启动参数。 */
@@ -65,6 +67,15 @@ const char *whost_engine_version(const whost_engine *engine);
 size_t whost_engine_session_count(const whost_engine *engine);
 
 whost_session *whost_session_find(whost_engine *engine, uint64_t id);
+
+/*
+ * 构造「新会话」要用的 config：清零并填官方默认值，再写入当前模糊音设置。
+ * 新建会话与 config_get 的 session_bytes 都走这一个函数，保证报出的字节
+ * 就是实际交给 wxime_create_session 的那份内容。
+ */
+void whost_engine_session_config(const whost_engine *engine,
+                                 wsession_config *config);
+
 uint64_t whost_session_open(whost_engine *engine);
 void whost_session_close(whost_engine *engine, uint64_t session);
 int whost_key(whost_engine *engine, uint64_t session, char key);

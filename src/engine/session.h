@@ -107,6 +107,56 @@ _Static_assert(offsetof(wsession_config, flag_128) == 0x128,
                "flag_128 @ 0x128");
 
 /*
+ * S11：模糊音开关在会话 config 的 +0x0d..+0x1f，位于 +0x08 起的
+ * ExtraOption（0x24 字节）内部。依据是官方二进制里 ExtraOption 的字段
+ * 顺序（等同日志里 ", augment option: " 打印的那份结构）：
+ *   enable_shift_key_correction、enable_exchange、enable_keyboard_neighbour、
+ *   enable_insert_at_middle、enable_skip 五个开关之后，
+ *   紧跟 19 个 enable_* 模糊音开关（nl、rl、hf、gk、ang、iang、uang、
+ *   c_ch、s_sh、z_zh、hui_fei、eng、ing、ong、huang_wang、un_ong、
+ *   un_iong、an_ai、eng_ong）。ExtraOption 从 +0x08 开始，前 5 个开关占
+ *   +0x08..+0x0c，因此模糊音正好落在 +0x0d..+0x1f。
+ * 本阶段只开放其中 9 个，其余位保持 0（见 host/config.c 的映射表）。
+ */
+#define WSESSION_FUZZY_OFFSET 0x0d
+
+_Static_assert(offsetof(wsession_config, extra_option) + 5
+                   == WSESSION_FUZZY_OFFSET,
+               "fuzzy switches start at config +0x0d");
+_Static_assert(WSESSION_FUZZY_OFFSET + 18 == 0x1f,
+               "fuzzy switches end at config +0x1f");
+
+/* 19 个模糊音开关的顺序，对应 +0x0d..+0x1f。 */
+typedef enum {
+    WSESSION_FUZZY_NL = 0,
+    WSESSION_FUZZY_RL,
+    WSESSION_FUZZY_HF,
+    WSESSION_FUZZY_GK,
+    WSESSION_FUZZY_AN_ANG,
+    WSESSION_FUZZY_IAN_IANG,
+    WSESSION_FUZZY_UAN_UANG,
+    WSESSION_FUZZY_C_CH,
+    WSESSION_FUZZY_S_SH,
+    WSESSION_FUZZY_Z_ZH,
+    WSESSION_FUZZY_HUI_FEI,
+    WSESSION_FUZZY_EN_ENG,
+    WSESSION_FUZZY_IN_ING,
+    WSESSION_FUZZY_ON_ONG,
+    WSESSION_FUZZY_HUANG_WANG,
+    WSESSION_FUZZY_UN_ONG,
+    WSESSION_FUZZY_UN_IONG,
+    WSESSION_FUZZY_AN_AI,
+    WSESSION_FUZZY_ENG_ONG,
+    WSESSION_FUZZY_COUNT
+} wsession_fuzzy;
+
+/* 写/读会话 config 的模糊音开关（越界参数返回 false，不写内存）。 */
+bool wsession_config_set_fuzzy(wsession_config *config, wsession_fuzzy option,
+                               bool enabled);
+bool wsession_config_get_fuzzy(const wsession_config *config,
+                               wsession_fuzzy option);
+
+/*
  * 填宿主可证实的默认值：全零 + flag_01=1、flag_128=1（官方构造点常量）。
  * type/async/实验开关全部为 0。
  */

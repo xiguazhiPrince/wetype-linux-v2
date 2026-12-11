@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,10 @@ static void print_usage(FILE *stream)
         "  wetype host --app <WeType.app> [--socket <path>]\n"
         "              [--sandbox|--no-sandbox] [--json] [--verbose]\n"
         "  wetype health --socket <path> [--json]\n"
+        "  wetype config get [--socket <path>] [--json]\n"
+        "  wetype config set [--socket <path>] [--json]\n"
+        "              --fuzzy-zh-z=0|1 ... --page-size=N\n"
+        "              [--phrases=0|1] [--clipboard=0|1]\n"
         "  wetype host-worker --listen-fd N [--status-fd N] [--pid-fd N]\n"
         "              --app <WeType.app> [--restarts N]\n"
         "              [--sandbox-launched] [--host-netns <netns>]\n"
@@ -2416,6 +2421,511 @@ static int run_clip(int argc, char **argv)
     return WERR_USAGE;
 }
 
+/* ------------------------------------------------------------------ */
+/* config（S11）                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    bool json;
+    bool help;
+    const char *socket_path;
+    bool fuzzy_given[WHOST_FUZZY_OPTION_COUNT];
+    bool fuzzy_value[WHOST_FUZZY_OPTION_COUNT];
+    bool page_size_given;
+    long page_size;
+    bool phrases_given;
+    bool phrases;
+    bool clipboard_given;
+    bool clipboard;
+} config_args;
+
+static void print_config_help_error(void)
+{
+    fprintf(stderr,
+            "config: 用法\n"
+            "  wetype config get [--socket <path>] [--json]\n"
+            "  wetype config set [--socket <path>] [--json]\n"
+            "      --fuzzy-zh-z=0|1 --fuzzy-ch-c=0|1 --fuzzy-sh-s=0|1\n"
+            "      --fuzzy-n-l=0|1 --fuzzy-an-ang=0|1 --fuzzy-en-eng=0|1\n"
+            "      --fuzzy-in-ing=0|1 --fuzzy-hui-fei=0|1\n"
+            "      --fuzzy-huang-wang=0|1 --page-size=3..9\n"
+            "      [--phrases=0|1] [--clipboard=0|1]\n");
+}
+
+static bool parse_config_bool(const char *text, bool *out)
+{
+    if (text == NULL) {
+        return false;
+    }
+    if (strcmp(text, "1") == 0 || strcmp(text, "true") == 0
+        || strcmp(text, "on") == 0) {
+        *out = true;
+        return true;
+    }
+    if (strcmp(text, "0") == 0 || strcmp(text, "false") == 0
+        || strcmp(text, "off") == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * --fuzzy-<name>[=BOOL]：名字里的 '-' 换成 '_' 后按 host/config.c 的规范名
+ * 或别名查表（zh-z → zh_z，n-l → n_l）。省略值等价于 1。
+ */
+static bool parse_config_fuzzy(const char *key, const char *value,
+                               config_args *args)
+{
+    char name[64];
+    size_t length;
+    size_t i;
+    bool enabled;
+    int index;
+
+    if (value == NULL) {
+        return false;
+    }
+    length = strlen(key);
+    if (length == 0 || length >= sizeof(name)) {
+        return false;
+    }
+    for (i = 0; i < length; i++) {
+        name[i] = key[i] == '-' ? '_' : key[i];
+    }
+    name[length] = '\0';
+    index = whost_fuzzy_option_index(name);
+    if (index < 0) {
+        wlog_error("phase=args key=--fuzzy-%s detail=\"未知模糊音选项\"", key);
+        return false;
+    }
+    if (!parse_config_bool(value, &enabled)) {
+        wlog_error("phase=args key=--fuzzy-%s value=\"%s\""
+                   " detail=\"需要 0/1\"", key, value);
+        return false;
+    }
+    args->fuzzy_given[index] = true;
+    args->fuzzy_value[index] = enabled;
+    return true;
+}
+
+static bool parse_config_args(int argc, char **argv, config_args *args)
+{
+    int i;
+
+    memset(args, 0, sizeof(*args));
+    for (i = 3; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--json") == 0) {
+            args->json = true;
+            continue;
+        }
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            args->help = true;
+            continue;
+        }
+        if (strcmp(arg, "--socket") == 0) {
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--socket detail=\"missing value\"");
+                return false;
+            }
+            args->socket_path = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--socket=", 9) == 0) {
+            args->socket_path = arg + 9;
+            continue;
+        }
+        if (strncmp(arg, "--fuzzy-", 8) == 0) {
+            const char *key = arg + 8;
+            const char *equal = strchr(key, '=');
+            const char *value;
+
+            if (equal != NULL) {
+                char key_buffer[64];
+                size_t length = (size_t)(equal - key);
+
+                if (length == 0 || length >= sizeof(key_buffer)) {
+                    return false;
+                }
+                memcpy(key_buffer, key, length);
+                key_buffer[length] = '\0';
+                value = equal + 1;
+                if (!parse_config_fuzzy(key_buffer, value, args)) {
+                    return false;
+                }
+            } else {
+                if (i + 1 >= argc) {
+                    wlog_error("phase=args arg=\"%s\""
+                               " detail=\"缺少布尔值\"", arg);
+                    return false;
+                }
+                if (!parse_config_fuzzy(key, argv[++i], args)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (strncmp(arg, "--page-size", 11) == 0
+            && (arg[11] == '\0' || arg[11] == '=')) {
+            const char *value;
+            long parsed = 0;
+
+            if (arg[11] == '=') {
+                value = arg + 12;
+            } else {
+                if (i + 1 >= argc) {
+                    wlog_error("phase=args key=--page-size"
+                               " detail=\"缺少值\"");
+                    return false;
+                }
+                value = argv[++i];
+            }
+            if (!parse_integer(value, &parsed)
+                || !whost_config_page_size_valid(parsed)) {
+                wlog_error("phase=args key=--page-size value=\"%s\""
+                           " detail=\"需要 %d..%d 的整数\"", value,
+                           WHOST_PAGE_SIZE_MIN, WHOST_PAGE_SIZE_MAX);
+                return false;
+            }
+            args->page_size = parsed;
+            args->page_size_given = true;
+            continue;
+        }
+        if (strncmp(arg, "--phrases", 9) == 0
+            && (arg[9] == '\0' || arg[9] == '=')) {
+            bool value = true;
+
+            if (arg[9] == '=') {
+                if (!parse_config_bool(arg + 10, &value)) {
+                    wlog_error("phase=args key=--phrases value=\"%s\""
+                               " detail=\"需要 0/1\"", arg + 10);
+                    return false;
+                }
+            } else if (i + 1 < argc && argv[i + 1][0] != '-') {
+                if (!parse_config_bool(argv[i + 1], &value)) {
+                    wlog_error("phase=args key=--phrases value=\"%s\""
+                               " detail=\"需要 0/1\"", argv[i + 1]);
+                    return false;
+                }
+                i++;
+            }
+            args->phrases = value;
+            args->phrases_given = true;
+            continue;
+        }
+        if (strncmp(arg, "--clipboard", 11) == 0
+            && (arg[11] == '\0' || arg[11] == '=')) {
+            bool value = true;
+
+            if (arg[11] == '=') {
+                if (!parse_config_bool(arg + 12, &value)) {
+                    wlog_error("phase=args key=--clipboard value=\"%s\""
+                               " detail=\"需要 0/1\"", arg + 12);
+                    return false;
+                }
+            } else if (i + 1 < argc && argv[i + 1][0] != '-') {
+                if (!parse_config_bool(argv[i + 1], &value)) {
+                    wlog_error("phase=args key=--clipboard value=\"%s\""
+                               " detail=\"需要 0/1\"", argv[i + 1]);
+                    return false;
+                }
+                i++;
+            }
+            args->clipboard = value;
+            args->clipboard_given = true;
+            continue;
+        }
+        wlog_error("phase=args arg=\"%s\" detail=\"unknown option\"", arg);
+        return false;
+    }
+    return true;
+}
+
+static bool config_args_has_fields(const config_args *args)
+{
+    int i;
+
+    for (i = 0; i < WHOST_FUZZY_OPTION_COUNT; i++) {
+        if (args->fuzzy_given[i]) {
+            return true;
+        }
+    }
+    return args->page_size_given || args->phrases_given
+           || args->clipboard_given;
+}
+
+static bool append_request_text(char *out, size_t cap, size_t *used,
+                                const char *fmt, ...)
+{
+    va_list va;
+    int written;
+
+    if (*used >= cap) {
+        return false;
+    }
+    va_start(va, fmt);
+    written = vsnprintf(out + *used, cap - *used, fmt, va);
+    va_end(va);
+    if (written < 0 || (size_t)written >= cap - *used) {
+        return false;
+    }
+    *used += (size_t)written;
+    return true;
+}
+
+static bool build_config_set_request(const config_args *args, char *out,
+                                     size_t cap)
+{
+    size_t used = 0;
+    int i;
+    bool first = true;
+
+    if (!append_request_text(out, cap, &used, "{\"op\":\"config_set\"")) {
+        return false;
+    }
+    for (i = 0; i < WHOST_FUZZY_OPTION_COUNT; i++) {
+        if (!args->fuzzy_given[i]) {
+            continue;
+        }
+        if (first) {
+            if (!append_request_text(out, cap, &used, ",\"fuzzy\":{")) {
+                return false;
+            }
+            first = false;
+        } else if (!append_request_text(out, cap, &used, ",")) {
+            return false;
+        }
+        if (!append_request_text(out, cap, &used, "\"%s\":%s",
+                                 whost_fuzzy_options[i].name,
+                                 args->fuzzy_value[i] ? "true" : "false")) {
+            return false;
+        }
+    }
+    if (!first && !append_request_text(out, cap, &used, "}")) {
+        return false;
+    }
+    if (args->page_size_given
+        && !append_request_text(out, cap, &used, ",\"page_size\":%ld",
+                                args->page_size)) {
+        return false;
+    }
+    if (args->phrases_given
+        && !append_request_text(out, cap, &used, ",\"phrases\":%s",
+                                args->phrases ? "true" : "false")) {
+        return false;
+    }
+    if (args->clipboard_given
+        && !append_request_text(out, cap, &used, ",\"clipboard\":%s",
+                                args->clipboard ? "true" : "false")) {
+        return false;
+    }
+    return append_request_text(out, cap, &used, "}");
+}
+
+static const char *config_json_field(const char *json, const char *key)
+{
+    char pattern[64];
+    const char *p;
+
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    p = strstr(json, pattern);
+    if (p == NULL) {
+        return NULL;
+    }
+    p += strlen(pattern);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != ':') {
+        return NULL;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return p;
+}
+
+static bool config_json_bool(const char *json, const char *key, bool *out)
+{
+    const char *p = config_json_field(json, key);
+
+    if (p == NULL) {
+        return false;
+    }
+    if (strncmp(p, "true", 4) == 0) {
+        *out = true;
+        return true;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool config_json_long(const char *json, const char *key, long *out)
+{
+    const char *p = config_json_field(json, key);
+    char *end = NULL;
+    long value;
+
+    if (p == NULL) {
+        return false;
+    }
+    value = strtol(p, &end, 10);
+    if (end == p) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+static bool config_json_string(const char *json, const char *key, char *out,
+                               size_t cap)
+{
+    const char *p = config_json_field(json, key);
+    size_t used = 0;
+
+    if (p == NULL || *p != '"') {
+        return false;
+    }
+    p++;
+    while (*p != '\0' && *p != '"') {
+        if (used + 1 < cap) {
+            out[used] = *p;
+        }
+        used++;
+        p++;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    if (cap > 0) {
+        out[used < cap ? used : cap - 1] = '\0';
+    }
+    return true;
+}
+
+static void print_config_response(const char *response)
+{
+    char session_bytes[WHOST_SESSION_HEX_CAP] = "";
+    long page_size = 0;
+    bool value = false;
+    int i;
+
+    fputs("fuzzy", stdout);
+    for (i = 0; i < WHOST_FUZZY_OPTION_COUNT; i++) {
+        if (config_json_bool(response, whost_fuzzy_options[i].name, &value)) {
+            printf(" %s=%s", whost_fuzzy_options[i].name,
+                   value ? "on" : "off");
+        }
+    }
+    fputc('\n', stdout);
+    if (config_json_long(response, "page_size", &page_size)) {
+        printf("page_size %ld\n", page_size);
+    }
+    if (config_json_bool(response, "phrases", &value)) {
+        printf("phrases %s\n", value ? "on" : "off");
+    }
+    if (config_json_bool(response, "clipboard", &value)) {
+        printf("clipboard %s\n", value ? "on" : "off");
+    }
+    if (config_json_string(response, "session_bytes", session_bytes,
+                           sizeof(session_bytes))) {
+        printf("session_bytes %s\n", session_bytes);
+    }
+}
+
+static int run_config(int argc, char **argv)
+{
+    const char *action = argc > 2 ? argv[2] : NULL;
+    config_args args;
+    char default_path[4096];
+    const char *socket_path;
+    char request[2048];
+    char response[4096];
+    char error[256] = "";
+    bool is_get;
+    wclient *client;
+
+    if (action == NULL) {
+        print_config_help_error();
+        return WERR_USAGE;
+    }
+    if (strcmp(action, "--help") == 0 || strcmp(action, "-h") == 0) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    if (strcmp(action, "get") != 0 && strcmp(action, "set") != 0) {
+        wlog_error("phase=args action=\"%s\" detail=\"config 只支持 get/set\"",
+                   action);
+        print_config_help_error();
+        return WERR_USAGE;
+    }
+    is_get = strcmp(action, "get") == 0;
+    if (!parse_config_args(argc, argv, &args)) {
+        print_config_help_error();
+        return WERR_USAGE;
+    }
+    if (args.help) {
+        print_usage(stdout);
+        return WERR_OK;
+    }
+    if (is_get && config_args_has_fields(&args)) {
+        wlog_error("phase=args detail=\"config get 不接受输入选项\"");
+        print_config_help_error();
+        return WERR_USAGE;
+    }
+    if (!is_get && !config_args_has_fields(&args)) {
+        wlog_error("phase=args detail=\"config set 至少需要一个选项\"");
+        print_config_help_error();
+        return WERR_USAGE;
+    }
+    socket_path = args.socket_path;
+    if (socket_path == NULL || socket_path[0] == '\0') {
+        whost_default_socket_path(default_path, sizeof(default_path));
+        socket_path = default_path;
+    }
+    if (is_get) {
+        snprintf(request, sizeof(request), "{\"op\":\"config_get\"}");
+    } else if (!build_config_set_request(&args, request, sizeof(request))) {
+        wlog_error("phase=args detail=\"配置请求过长\"");
+        return WERR_USAGE;
+    }
+    client = wclient_new();
+    if (client == NULL) {
+        return WERR_RESULT;
+    }
+    if (wclient_connect(client, socket_path, error, sizeof(error)) != 0) {
+        fprintf(stderr, "config: 无法连接宿主 %s: %s\n", socket_path, error);
+        wclient_free(client);
+        return WERR_RESULT;
+    }
+    if (wclient_request(client, request, response, sizeof(response), error,
+                        sizeof(error))
+        != 0) {
+        fprintf(stderr, "config: %s\n", error);
+        wclient_free(client);
+        return WERR_RESULT;
+    }
+    wclient_free(client);
+    if (strstr(response, "\"ok\":true") == NULL) {
+        fprintf(stderr, "config: %s\n", response);
+        return WERR_RESULT;
+    }
+    if (args.json) {
+        printf("%s\n", response);
+    } else if (is_get) {
+        print_config_response(response);
+    } else {
+        printf("ok\n");
+    }
+    return flush_stdout();
+}
+
 int main(int argc, char **argv)
 {
     options opt;
@@ -2436,6 +2946,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "clip") == 0) {
         return run_clip(argc, argv);
+    }
+    if (strcmp(argv[1], "config") == 0) {
+        return run_config(argc, argv);
     }
     if (strcmp(argv[1], "load") == 0) {
         command = CMD_LOAD;

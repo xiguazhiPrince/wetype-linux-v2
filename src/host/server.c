@@ -423,7 +423,9 @@ static void dispatch(whost_engine *engine, whost_client *client,
     if (strcmp(request.op, "clip_add") == 0) {
         int rc;
 
-        if (!request.has_text) {
+        if (!engine->config.clipboard) {
+            write_error(out, "clip_add", "clipboard disabled");
+        } else if (!request.has_text) {
             write_error(out, "clip_add", "missing text");
         } else {
             rc = wstore_clip_add(&engine->store, request.text);
@@ -511,6 +513,63 @@ static void dispatch(whost_engine *engine, whost_client *client,
         whost_json_write_string(out, g_health.netns);
         fprintf(out, ",\"inet_probe_errno\":%d}\n",
                 g_health.inet_probe_errno);
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "config_set") == 0) {
+        size_t i;
+        bool valid = true;
+
+        for (i = 0; i < WSESSION_FUZZY_COUNT; i++) {
+            if (request.has_fuzzy[i]) {
+                engine->config.fuzzy[i] = request.fuzzy[i];
+            }
+        }
+        if (request.has_page_size) {
+            if (!whost_config_page_size_valid(request.page_size)) {
+                valid = false;
+            } else {
+                engine->config.page_size = (int)request.page_size;
+            }
+        }
+        if (request.has_phrases) {
+            engine->config.phrases = request.phrases;
+        }
+        if (request.has_clipboard) {
+            engine->config.clipboard = request.clipboard;
+        }
+        if (!valid) {
+            write_error(out, "config_set", "bad page size");
+        } else {
+            write_ok(out, "config_set");
+        }
+        fclose(out);
+        return;
+    }
+    if (strcmp(request.op, "config_get") == 0) {
+        wsession_config session_config;
+        char hex[WHOST_SESSION_HEX_CAP];
+        size_t i;
+
+        /*
+         * session_bytes 必须来自「新建会话真正会用的那份 config」：这里
+         * 调用的 whost_engine_session_config 与 whost_session_open 用的是
+         * 同一个函数，不另算一份。
+         */
+        whost_engine_session_config(engine, &session_config);
+        whost_session_config_bytes(&session_config, hex);
+        fputs("{\"ok\":true,\"op\":\"config_get\",\"fuzzy\":{", out);
+        for (i = 0; i < WHOST_FUZZY_OPTION_COUNT; i++) {
+            const whost_fuzzy_option *option = &whost_fuzzy_options[i];
+
+            fprintf(out, "%s\"%s\":%s", i > 0 ? "," : "", option->name,
+                    engine->config.fuzzy[option->option] ? "true" : "false");
+        }
+        fprintf(out, "},\"page_size\":%d,\"phrases\":%s,\"clipboard\":%s,"
+                     "\"session_bytes\":\"%s\"}\n",
+                engine->config.page_size,
+                engine->config.phrases ? "true" : "false",
+                engine->config.clipboard ? "true" : "false", hex);
         fclose(out);
         return;
     }

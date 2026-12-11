@@ -23,6 +23,19 @@ int wclient_connect(wclient *client, const char *socket_path, char *error,
 void wclient_disconnect(wclient *client);
 bool wclient_connected(const wclient *client);
 
+/*
+ * 覆盖连接后的收发超时（毫秒）。传入 <=0 时恢复默认的 20 秒。
+ * 配置下发这类「失败只告警」的路径用较短超时，避免卡住调用方。
+ */
+void wclient_set_timeout(wclient *client, int timeout_ms);
+
+/*
+ * 发送一行原始 ndjson 请求（不含换行符），读取一行响应。
+ * 成功时 response 是不含换行的 NUL 结尾 JSON；容量不足返回 -1。
+ */
+int wclient_request(wclient *client, const char *request, char *response,
+                    size_t response_cap, char *error, size_t error_cap);
+
 int wclient_ping(wclient *client, char *engine, size_t engine_cap,
                  char *error, size_t error_cap);
 int wclient_open(wclient *client, uint64_t *session, char *error,

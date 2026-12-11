@@ -151,6 +151,7 @@ whost_engine *whost_engine_init(const char *app, const wmacho *macho,
     engine->macho = macho;
     engine->api = api;
     engine->next_session_id = 1;
+    whost_config_defaults(&engine->config);
     if (wstore_open(&engine->store) != WERR_OK) {
         wlog_error("phase=host step=store detail=\"无法加载本地常用语/剪贴板\"");
         free(engine);
@@ -291,6 +292,18 @@ whost_session *whost_session_find(whost_engine *engine, uint64_t id)
     return whost_session_by_id(engine, id);
 }
 
+void whost_engine_session_config(const whost_engine *engine,
+                                 wsession_config *config)
+{
+    if (config == NULL) {
+        return;
+    }
+    wsession_config_init(config);
+    if (engine != NULL) {
+        whost_config_apply_session(&engine->config, config);
+    }
+}
+
 uint64_t whost_session_open(whost_engine *engine)
 {
     wsession_config config;
@@ -311,7 +324,7 @@ uint64_t whost_session_open(whost_engine *engine)
     if (entry == NULL) {
         return 0;
     }
-    wsession_config_init(&config);
+    whost_engine_session_config(engine, &config);
     engine->active = NULL;
     rc = wsession_create(engine->macho, engine->api, &config, &handle);
     if (rc != WERR_OK || handle == 0) {
@@ -416,7 +429,9 @@ int whost_key(whost_engine *engine, uint64_t session, char key)
         entry->preedit[entry->preedit_len++] = key;
         entry->preedit[entry->preedit_len] = '\0';
     }
-    inject_phrase_candidate(engine, entry);
+    if (engine->config.phrases) {
+        inject_phrase_candidate(engine, entry);
+    }
     return WERR_OK;
 }
 
