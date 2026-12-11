@@ -335,7 +335,8 @@ if IBus is not None:
             self._client = None
             self._preedit = ""
             self._candidates = []
-            # 当前页第一条候选在整个候选列表里的下标（分页游标）。
+            # 当前高亮候选在整个候选列表里的绝对下标（0 起）。
+            # 左右键移动它，翻页也移动它；IBus 按它所在页渲染候选窗。
             self._cursor = 0
             # 每页候选数：默认沿用微信输入法的 5，连上宿主后读配置覆盖。
             self._page_size = DEFAULT_PAGE_SIZE
@@ -520,13 +521,27 @@ if IBus is not None:
                 return False
             total = len(self._candidates)
             step = self._page_size * direction
-            target = self._cursor + step
+            page_start = (self._cursor // self._page_size) * self._page_size
+            target = page_start + step
             if target < 0:
                 target = 0
             if target >= total:
-                # 已到最后一页：维持在最后一页的起始位置。
-                last_page = ((total - 1) // self._page_size) * self._page_size
-                target = last_page
+                target = ((total - 1) // self._page_size) * self._page_size
+            if target == self._cursor:
+                return True
+            self._cursor = target
+            self._update_display()
+            return True
+
+        def _move_selection(self, delta):
+            """左右键：在同一页/跨页移动高亮候选。"""
+            if not self._candidates:
+                return False
+            target = self._cursor + delta
+            if target < 0:
+                target = 0
+            if target >= len(self._candidates):
+                target = len(self._candidates) - 1
             if target == self._cursor:
                 return True
             self._cursor = target
@@ -614,13 +629,21 @@ if IBus is not None:
             if not character:
                 # 组合中接管方向键，避免把应用里的光标挪走（实机踩到）。
                 if self._preedit or self._candidates:
-                    if keyval == IBus.KEY_Left and self._caret > 0:
-                        self._caret -= 1
-                        self._update_display()
+                    # 有候选时左右键用于挑候选（用户明确要的行为）；
+                    # 没有候选时才用于在拼音串里移动光标。
+                    if keyval == IBus.KEY_Left:
+                        if self._candidates:
+                            return self._move_selection(-1)
+                        if self._caret > 0:
+                            self._caret -= 1
+                            self._update_display()
                         return True
-                    if keyval == IBus.KEY_Right and self._caret < len(self._preedit):
-                        self._caret += 1
-                        self._update_display()
+                    if keyval == IBus.KEY_Right:
+                        if self._candidates:
+                            return self._move_selection(1)
+                        if self._caret < len(self._preedit):
+                            self._caret += 1
+                            self._update_display()
                         return True
                     if keyval == IBus.KEY_Home:
                         self._caret = 0
@@ -652,7 +675,8 @@ if IBus is not None:
                 if not self._preedit and not self._candidates:
                     return False
                 offset = ord(character) - ord("0") - 1
-                index = self._cursor + offset + 1
+                page_start = (self._cursor // self._page_size) * self._page_size
+                index = page_start + offset + 1
                 if index > len(self._candidates):
                     # 候选不够时吞掉数字，避免把数字插进正在组合的预编辑。
                     return True
