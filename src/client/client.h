@@ -40,6 +40,13 @@ int wclient_close(wclient *client, uint64_t session, char *error,
                   size_t error_cap);
 
 /*
+ * 查询宿主 health：连接、发 {"op":"health"}、读一行响应。
+ * json_output=true 时原样打印该行 JSON；否则打印可读的 key=value。
+ * 返回 0 表示 ok:true，失败返回 -1。
+ */
+int wclient_health(const char *socket_path, bool json_output);
+
+/*
  * 自检流程：ping → open → 逐键 nihao → 断言候选含「你好」→ select →
  * 断言 committed → reset → close。成功返回 0，失败返回 9。
  */

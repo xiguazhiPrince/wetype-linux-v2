@@ -45,6 +45,18 @@ struct whost_engine {
     whost_session *active;
 };
 
+/* host-worker（引擎子进程）启动参数。 */
+typedef struct {
+    int listen_fd;      /* 监督进程创建好的 AF_UNIX 监听 fd */
+    int status_fd;      /* 就绪管道写端；-1 表示不报告 */
+    int pid_fd;         /* 监督进程写入宿主命名空间 pid 的管道读端；-1 表示无 */
+    long restarts;      /* 本次启动时监督进程累计的重启次数 */
+    bool sandbox_launched;  /* 是否经 bwrap 启动 */
+    const char *host_netns; /* 监督进程所在 netns，用于核验隔离 */
+    bool json;
+    bool verbose;
+} whost_worker_options;
+
 /* 引擎初始化：initialize → patch/hook → io loop → 词典 → group sync。 */
 whost_engine *whost_engine_init(const char *app, const wmacho *macho,
                                 const wsession_api *api, bool verbose);
@@ -63,9 +75,23 @@ int whost_reset(whost_engine *engine, uint64_t session);
 int whost_set_option(whost_engine *engine, uint64_t session, int key,
                      bool value);
 
-/* 常驻宿主主循环。 */
-int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
-              const char *socket_path, bool json, bool verbose,
-              const char *engine_dir);
+/*
+ * 引擎子进程主循环：在已监听的 fd 上 accept，处理 ndjson 请求。
+ * 就绪后经 status_fd 写一行 "ready <engine-version>"。
+ */
+int whost_worker_run(const char *app, const wmacho *macho,
+                     const wsession_api *api,
+                     const whost_worker_options *options);
+
+/*
+ * 监督进程：创建并持有监听 socket，fork/exec 引擎子进程（默认在
+ * bwrap 沙箱内），子进程异常退出时按退避策略重启，degraded 时由
+ * 监督进程自己回应 engine-unavailable。
+ */
+int whost_supervise(const char *app, const char *socket_path, bool sandbox,
+                    bool json, bool verbose);
+
+/* 默认 Unix socket 路径（$XDG_RUNTIME_DIR 或 $HOME 回退）。 */
+void whost_default_socket_path(char *out, size_t capacity);
 
 #endif

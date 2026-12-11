@@ -41,6 +41,8 @@ WETYPE_SRCS := \
 	src/host/engine.c \
 	src/host/protocol.c \
 	src/host/server.c \
+	src/host/sandbox.c \
+	src/host/supervisor.c \
 	src/shim/resolver.c \
 	src/shim/trap.c \
 	src/shim/data.c \

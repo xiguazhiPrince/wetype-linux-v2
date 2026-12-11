@@ -47,6 +47,18 @@ typedef struct {
     bool load_all;
     bool no_dicts;
     bool dump_events;
+    bool sandbox;
+    bool sandbox_given;
+    bool sandbox_launched;
+    long listen_fd;
+    bool listen_fd_given;
+    long status_fd;
+    bool status_fd_given;
+    long pid_fd;
+    bool pid_fd_given;
+    long restarts;
+    bool restarts_given;
+    const char *host_netns;
 } options;
 
 typedef enum {
@@ -58,6 +70,8 @@ typedef enum {
     CMD_RUNTIME_REPORT,
     CMD_DICTS,
     CMD_HOST,
+    CMD_HOST_WORKER,
+    CMD_HEALTH,
     CMD_SELFTEST
 } wcommand;
 
@@ -85,6 +99,13 @@ static void print_usage(FILE *stream)
         "              [--engine-dir DIR]\n"
         "  wetype dicts --app <WeType.app> [--json] [--verbose]\n"
         "              [--engine-dir DIR]\n"
+        "  wetype host --app <WeType.app> [--socket <path>]\n"
+        "              [--sandbox|--no-sandbox] [--json] [--verbose]\n"
+        "  wetype health --socket <path> [--json]\n"
+        "  wetype host-worker --listen-fd N [--status-fd N] [--pid-fd N]\n"
+        "              --app <WeType.app> [--restarts N]\n"
+        "              [--sandbox-launched] [--host-netns <netns>]\n"
+        "              [--verbose]      (由 wetype host 内部调用)\n"
         "  wetype phrase add <trigger> <text>\n"
         "  wetype phrase list [--json]\n"
         "  wetype phrase remove <trigger>\n"
@@ -142,6 +163,23 @@ static void json_string(FILE *stream, const char *value)
     fputc('"', stream);
 }
 
+static bool parse_nonnegative_long(const char *text, long *out)
+{
+    char *end = NULL;
+    long value;
+
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (end == text || *end != '\0' || errno == ERANGE || value < 0) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
 static bool parse_options(int argc, char **argv, options *opt,
                           bool *want_help, bool app_required)
 {
@@ -149,6 +187,10 @@ static bool parse_options(int argc, char **argv, options *opt,
 
     memset(opt, 0, sizeof(*opt));
     opt->arch = WMACHO_DEFAULT_ARCH;
+    opt->sandbox = true;
+    opt->listen_fd = -1;
+    opt->status_fd = -1;
+    opt->pid_fd = -1;
     *want_help = false;
 
     for (i = 2; i < argc; i++) {
@@ -329,6 +371,91 @@ static bool parse_options(int argc, char **argv, options *opt,
         }
         if (strcmp(arg, "--dump-events") == 0) {
             opt->dump_events = true;
+            continue;
+        }
+        if (strcmp(arg, "--sandbox") == 0) {
+            opt->sandbox = true;
+            opt->sandbox_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--no-sandbox") == 0) {
+            opt->sandbox = false;
+            opt->sandbox_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--sandbox-launched") == 0) {
+            opt->sandbox_launched = true;
+            continue;
+        }
+        if (strcmp(arg, "--listen-fd") == 0) {
+            if (i + 1 >= argc || !parse_nonnegative_long(argv[++i],
+                                                        &opt->listen_fd)) {
+                wlog_error("phase=args key=--listen-fd"
+                           " detail=\"需要非负整数\"");
+                return false;
+            }
+            opt->listen_fd_given = true;
+            continue;
+        }
+        if (strncmp(arg, "--listen-fd=", 12) == 0) {
+            if (!parse_nonnegative_long(arg + 12, &opt->listen_fd)) {
+                wlog_error("phase=args key=--listen-fd"
+                           " detail=\"需要非负整数\"");
+                return false;
+            }
+            opt->listen_fd_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--status-fd") == 0) {
+            if (i + 1 >= argc || !parse_nonnegative_long(argv[++i],
+                                                        &opt->status_fd)) {
+                wlog_error("phase=args key=--status-fd"
+                           " detail=\"需要非负整数\"");
+                return false;
+            }
+            opt->status_fd_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--pid-fd") == 0) {
+            if (i + 1 >= argc || !parse_nonnegative_long(argv[++i],
+                                                        &opt->pid_fd)) {
+                wlog_error("phase=args key=--pid-fd"
+                           " detail=\"需要非负整数\"");
+                return false;
+            }
+            opt->pid_fd_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--restarts") == 0) {
+            if (i + 1 >= argc || !parse_nonnegative_long(argv[++i],
+                                                        &opt->restarts)) {
+                wlog_error("phase=args key=--restarts"
+                           " detail=\"需要非负整数\"");
+                return false;
+            }
+            opt->restarts_given = true;
+            continue;
+        }
+        if (strncmp(arg, "--restarts=", 11) == 0) {
+            if (!parse_nonnegative_long(arg + 11, &opt->restarts)) {
+                wlog_error("phase=args key=--restarts"
+                           " detail=\"需要非负整数\"");
+                return false;
+            }
+            opt->restarts_given = true;
+            continue;
+        }
+        if (strcmp(arg, "--host-netns") == 0) {
+            if (i + 1 >= argc) {
+                wlog_error("phase=args key=--host-netns"
+                           " detail=\"missing value\"");
+                return false;
+            }
+            opt->host_netns = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--host-netns=", 13) == 0) {
+            opt->host_netns = arg + 13;
             continue;
         }
         if (arg[0] != '-' && opt->symbol == NULL) {
@@ -1693,19 +1820,37 @@ static int run_selftest(const options *opt)
 
 static int run_host(const options *opt)
 {
-    prepared_image prep;
-    wsession_api api;
-    char engine_dir[4096];
     int rc;
 
     if (opt->app == NULL) {
         wlog_error("phase=args key=--app detail=\"host 需要 --app\"");
         return WERR_USAGE;
     }
-    engine_dir[0] = '\0';
-    if (!wtype_default_engine_dir(engine_dir, sizeof(engine_dir))) {
-        wlog_error("phase=args detail=\"无法确定引擎目录\"");
-        return WERR_INPUT;
+    /*
+     * 监督进程自己不碰引擎映像：只创建监听 socket、fork/exec 引擎
+     * 子进程、维护重启策略，并在 degraded 时代为回应协议错误。
+     */
+    rc = whost_supervise(opt->app, opt->socket_path, opt->sandbox,
+                         opt->json, opt->verbose);
+    fflush(NULL);
+    _exit(rc);
+}
+
+static int run_host_worker(const options *opt)
+{
+    prepared_image prep;
+    wsession_api api;
+    whost_worker_options worker;
+    int rc;
+
+    if (opt->app == NULL) {
+        wlog_error("phase=args key=--app detail=\"host-worker 需要 --app\"");
+        return WERR_USAGE;
+    }
+    if (!opt->listen_fd_given || opt->listen_fd > INT_MAX) {
+        wlog_error("phase=args key=--listen-fd"
+                   " detail=\"host-worker 需要 --listen-fd\"");
+        return WERR_USAGE;
     }
     prepared_init(&prep);
     rc = prepared_open(&prep, opt);
@@ -1716,8 +1861,17 @@ static int run_host(const options *opt)
     if (rc != WERR_OK) {
         return rc;
     }
-    rc = whost_run(opt->app, &prep.macho, &api, opt->socket_path, opt->json,
-                   opt->verbose, engine_dir);
+    memset(&worker, 0, sizeof(worker));
+    worker.listen_fd = (int)opt->listen_fd;
+    worker.status_fd =
+        opt->status_fd_given ? (int)opt->status_fd : -1;
+    worker.pid_fd = opt->pid_fd_given ? (int)opt->pid_fd : -1;
+    worker.restarts = opt->restarts;
+    worker.sandbox_launched = opt->sandbox_launched;
+    worker.host_netns = opt->host_netns;
+    worker.json = opt->json;
+    worker.verbose = opt->verbose;
+    rc = whost_worker_run(opt->app, &prep.macho, &api, &worker);
     if (rc == WERR_CALL) {
         const wcall_fault *fault = wcall_last_fault();
 
@@ -1729,11 +1883,28 @@ static int run_host(const options *opt)
     }
     /*
      * 与 type 一样不 munmap：引擎的 async worker 线程还在跑，提前解除
-     * 映射会让它们踩到已释放的代码页。宿主退出也会走 _exit，避免 atexit
-     * 里 loguru/引擎线程的析构把进程卡住。
+     * 映射会让它们踩到已释放的代码页。worker 退出也会走 _exit，避免
+     * atexit 里 loguru/引擎线程的析构把进程卡住。
      */
     fflush(NULL);
     _exit(rc);
+}
+
+static int run_health(const options *opt)
+{
+    char default_path[4096];
+    const char *socket_path = opt->socket_path;
+    int rc;
+
+    if (socket_path == NULL || socket_path[0] == '\0') {
+        whost_default_socket_path(default_path, sizeof(default_path));
+        socket_path = default_path;
+    }
+    rc = wclient_health(socket_path, opt->json);
+    if (fflush(stdout) != 0) {
+        return WERR_RESULT;
+    }
+    return rc == 0 ? WERR_OK : WERR_RESULT;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2282,6 +2453,10 @@ int main(int argc, char **argv)
         command = CMD_DICTS;
     } else if (strcmp(argv[1], "host") == 0) {
         command = CMD_HOST;
+    } else if (strcmp(argv[1], "host-worker") == 0) {
+        command = CMD_HOST_WORKER;
+    } else if (strcmp(argv[1], "health") == 0) {
+        command = CMD_HEALTH;
     } else if (strcmp(argv[1], "selftest") == 0) {
         command = CMD_SELFTEST;
     } else {
@@ -2291,13 +2466,22 @@ int main(int argc, char **argv)
         return WERR_USAGE;
     }
     if (!parse_options(argc, argv, &opt, &want_help,
-                       command != CMD_SELFTEST)) {
+                       command != CMD_SELFTEST && command != CMD_HEALTH)) {
         print_usage(stderr);
         return WERR_USAGE;
     }
     if (want_help) {
         print_usage(stdout);
         return WERR_OK;
+    }
+    if (command != CMD_HOST && command != CMD_HOST_WORKER
+        && (opt.sandbox_given || opt.sandbox_launched
+            || opt.listen_fd_given || opt.status_fd_given
+            || opt.pid_fd_given || opt.restarts_given
+            || opt.host_netns != NULL)) {
+        wlog_error("phase=args detail=\"该子命令不接受沙箱/worker 选项\"");
+        print_usage(stderr);
+        return WERR_USAGE;
     }
 
     if (command == CMD_CALL) {
@@ -2339,6 +2523,63 @@ int main(int argc, char **argv)
         if (opt.init_given) {
             wlog_error("phase=args key=--init"
                        " detail=\"只有 call 支持 --init\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+    } else if (command == CMD_HOST) {
+        if (opt.symbol != NULL) {
+            wlog_error("phase=args arg=\"%s\""
+                       " detail=\"host 不接受位置参数\"", opt.symbol);
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.init_given || opt.engine_dir_given || opt.text != NULL
+            || opt.select_given || opt.keys || opt.dict_dir != NULL
+            || opt.load_all || opt.no_dicts || opt.dump_events) {
+            wlog_error("phase=args detail=\"host 不接受该选项组合\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.listen_fd_given || opt.status_fd_given || opt.pid_fd_given
+            || opt.restarts_given || opt.sandbox_launched
+            || opt.host_netns != NULL) {
+            wlog_error("phase=args detail=\"host-worker 的选项只能由"
+                       " wetype host 内部使用\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+    } else if (command == CMD_HOST_WORKER) {
+        if (opt.symbol != NULL) {
+            wlog_error("phase=args arg=\"%s\""
+                       " detail=\"host-worker 不接受位置参数\"", opt.symbol);
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (!opt.listen_fd_given) {
+            wlog_error("phase=args key=--listen-fd"
+                       " detail=\"host-worker 需要 --listen-fd\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.sandbox_given) {
+            wlog_error("phase=args detail=\"host-worker 用 --sandbox-launched"
+                       " 表示沙箱状态\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+        if (opt.init_given || opt.engine_dir_given || opt.text != NULL
+            || opt.select_given || opt.keys || opt.dict_dir != NULL
+            || opt.load_all || opt.no_dicts || opt.dump_events) {
+            wlog_error("phase=args detail=\"host-worker 不接受该选项组合\"");
+            print_usage(stderr);
+            return WERR_USAGE;
+        }
+    } else if (command == CMD_HEALTH) {
+        if (opt.symbol != NULL || opt.init_given || opt.engine_dir_given
+            || opt.text != NULL || opt.select_given || opt.keys
+            || opt.dict_dir != NULL || opt.load_all || opt.no_dicts
+            || opt.dump_events) {
+            wlog_error("phase=args detail=\"health 只接受 --socket/--json\"");
             print_usage(stderr);
             return WERR_USAGE;
         }
@@ -2387,6 +2628,10 @@ int main(int argc, char **argv)
         return run_dicts(&opt);
     case CMD_HOST:
         return run_host(&opt);
+    case CMD_HOST_WORKER:
+        return run_host_worker(&opt);
+    case CMD_HEALTH:
+        return run_health(&opt);
     case CMD_SELFTEST:
         return run_selftest(&opt);
     default:

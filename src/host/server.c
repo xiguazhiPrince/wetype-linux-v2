@@ -4,14 +4,15 @@
 #include "common/log.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
+#include <sys/prctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #define WHOST_MAX_CLIENTS 16
@@ -38,48 +39,67 @@ static void host_signal_handler(int sig)
     g_stop = 1;
 }
 
-static int ensure_directory(const char *path)
-{
-    char buffer[4096];
-    char *slash;
-    size_t length;
+/*
+ * health 的每一个数字都来自本进程的真实观测：
+ *   pid                 —— 监督进程从宿主 /proc 找到并通过 fd 5 告知的
+ *                          宿主命名空间 pid（找不到时回退 getpid()）
+ *   uptime_ms           —— CLOCK_MONOTONIC 的进程启动时刻差
+ *   restarts            —— 启动参数里监督进程维护的重启计数
+ *   netns               —— readlink("/proc/self/ns/net")
+ *   sandbox             —— 与监督进程 netns 不同（即真的换了网络命名空间）
+ *   inet_probe_errno    —— 首次 health 时真实调用一次
+ *                          socket(AF_INET, SOCK_STREAM, 0) 的 errno
+ */
+typedef struct {
+    bool valid;
+    pid_t pid;
+    long long start_ms;
+    long restarts;
+    bool sandbox;
+    char netns[128];
+    bool probed;
+    int inet_probe_errno;
+} whost_health_state;
 
-    if (path == NULL || path[0] == '\0') {
-        return -1;
+static whost_health_state g_health;
+
+static long long host_monotonic_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
     }
-    snprintf(buffer, sizeof(buffer), "%s", path);
-    length = strlen(buffer);
-    if (length == 0) {
-        return -1;
-    }
-    for (slash = buffer + 1; *slash != '\0'; slash++) {
-        if (*slash == '/') {
-            *slash = '\0';
-            if (mkdir(buffer, 0775) != 0 && errno != EEXIST) {
-                return -1;
-            }
-            *slash = '/';
-        }
-    }
-    if (mkdir(buffer, 0775) != 0 && errno != EEXIST) {
-        return -1;
-    }
-    return 0;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void default_socket_path(char *out, size_t cap)
+static pid_t host_read_pid_fd(int fd)
 {
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    const char *home = getenv("HOME");
+    struct pollfd poll_fd;
+    char buffer[64];
+    ssize_t bytes;
+    char *end = NULL;
+    long value;
 
-    if (runtime != NULL && runtime[0] == '/') {
-        snprintf(out, cap, "%s/wetype-linux/host.sock", runtime);
-    } else if (home != NULL && home[0] == '/') {
-        snprintf(out, cap, "%s/.local/share/wetype-linux/run/host.sock",
-                 home);
-    } else {
-        snprintf(out, cap, "/tmp/wetype-linux-host.sock");
+    if (fd < 0) {
+        return getpid();
     }
+    poll_fd.fd = fd;
+    poll_fd.events = POLLIN;
+    poll_fd.revents = 0;
+    if (poll(&poll_fd, 1, 2000) <= 0) {
+        return getpid();
+    }
+    bytes = read(fd, buffer, sizeof(buffer) - 1);
+    if (bytes <= 0) {
+        return getpid();
+    }
+    buffer[bytes] = '\0';
+    value = strtol(buffer, &end, 10);
+    if (end == buffer || value <= 0 || value > 0x7fffffffL) {
+        return getpid();
+    }
+    return (pid_t)value;
 }
 
 static void client_add_session(whost_client *client, uint64_t session)
@@ -462,6 +482,38 @@ static void dispatch(whost_engine *engine, whost_client *client,
         fclose(out);
         return;
     }
+    if (strcmp(request.op, "health") == 0) {
+        long long uptime_ms;
+
+        if (!g_health.valid) {
+            write_error(out, "health", "health unavailable");
+            fclose(out);
+            return;
+        }
+        if (!g_health.probed) {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+            g_health.inet_probe_errno = fd < 0 ? errno : 0;
+            if (fd >= 0) {
+                close(fd);
+            }
+            g_health.probed = true;
+        }
+        uptime_ms = host_monotonic_ms() - g_health.start_ms;
+        if (uptime_ms < 0) {
+            uptime_ms = 0;
+        }
+        fprintf(out, "{\"ok\":true,\"op\":\"health\",\"pid\":%ld,"
+                     "\"uptime_ms\":%lld,\"restarts\":%ld,\"sandbox\":%s,"
+                     "\"netns\":",
+                (long)g_health.pid, uptime_ms, g_health.restarts,
+                g_health.sandbox ? "true" : "false");
+        whost_json_write_string(out, g_health.netns);
+        fprintf(out, ",\"inet_probe_errno\":%d}\n",
+                g_health.inet_probe_errno);
+        fclose(out);
+        return;
+    }
     write_error(out, request.op, "unknown op");
     fclose(out);
 }
@@ -498,25 +550,64 @@ static void client_handle_lines(whost_engine *engine, whost_client *client)
     }
 }
 
-int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
-              const char *socket_path, bool json, bool verbose,
-              const char *engine_dir)
+int whost_worker_run(const char *app, const wmacho *macho,
+                     const wsession_api *api,
+                     const whost_worker_options *options)
 {
     whost_engine *engine;
-    char path[4096];
-    char dir[4096];
-    char escaped_path[8192];
-    struct sockaddr_un address;
     struct pollfd fds[WHOST_MAX_CLIENTS + 1];
     whost_client *clients = NULL;
-    int listen_fd = -1;
+    int listen_fd;
     size_t client_count = 0;
     int rc = WERR_OK;
     struct sigaction action;
+    ssize_t netns_bytes;
 
-    (void)engine_dir;
-    (void)json;
-    engine = whost_engine_init(app, macho, api, verbose);
+    if (options == NULL || options->listen_fd < 0) {
+        return WERR_INPUT;
+    }
+    listen_fd = options->listen_fd;
+    (void)options->json;
+    g_stop = 0;
+    memset(&g_health, 0, sizeof(g_health));
+    g_health.start_ms = host_monotonic_ms();
+    g_health.restarts = options->restarts;
+    netns_bytes = readlink("/proc/self/ns/net", g_health.netns,
+                           sizeof(g_health.netns) - 1);
+    if (netns_bytes > 0) {
+        g_health.netns[netns_bytes] = '\0';
+    } else {
+        snprintf(g_health.netns, sizeof(g_health.netns), "unknown");
+    }
+    if (options->sandbox_launched && options->host_netns != NULL
+        && options->host_netns[0] != '\0'
+        && strcmp(g_health.netns, options->host_netns) != 0) {
+        g_health.sandbox = true;
+    }
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = host_signal_handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    /*
+     * 监督进程/Sandbox 壳若被杀，worker 不能变成孤儿继续占着监听 fd。
+     * 直接模式父进程是监督进程；沙箱模式父进程是 PID 命名空间里的 bwrap。
+     */
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+
+    /*
+     * 引擎初始化会关闭它不认识的 fd（实测会关掉这条 pid 管道读端），
+     * 所以必须在 engine init 之前读监督进程送来的宿主命名空间 pid。
+     * 监督进程在子进程 exec 后立即开始扫描 /proc，正常情况下几十毫秒
+     * 内写进来；读不到时回退到本进程 getpid()。
+     */
+    g_health.pid = host_read_pid_fd(options->pid_fd);
+    if (options->pid_fd >= 0) {
+        close(options->pid_fd);
+    }
+    engine = whost_engine_init(app, macho, api, options->verbose);
     if (engine == NULL) {
         return WERR_CALL;
     }
@@ -526,43 +617,11 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
      * 一个短的固定宽限，避免在加载完成前就开始接请求。
      */
     usleep(200 * 1000);
-
-    if (socket_path != NULL && socket_path[0] != '\0') {
-        snprintf(path, sizeof(path), "%s", socket_path);
-    } else {
-        default_socket_path(path, sizeof(path));
-    }
-    snprintf(dir, sizeof(dir), "%s", path);
-    {
-        char *slash = strrchr(dir, '/');
-
-        if (slash != NULL) {
-            *slash = '\0';
-            if (ensure_directory(dir) != 0) {
-                wlog_error("phase=host detail=\"无法创建 socket 目录 %s\"",
-                           dir);
-                whost_engine_free(engine);
-                return WERR_INPUT;
-            }
-        }
-    }
-    unlink(path);
-    listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listen_fd < 0) {
-        wlog_error("phase=host step=socket errno=%d", errno);
-        whost_engine_free(engine);
-        return WERR_INPUT;
-    }
-    memset(&address, 0, sizeof(address));
-    address.sun_family = AF_UNIX;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
-    if (bind(listen_fd, (struct sockaddr *)&address, sizeof(address)) != 0
-        || listen(listen_fd, 8) != 0) {
-        wlog_error("phase=host step=bind errno=%d path=%s", errno, path);
-        close(listen_fd);
-        unlink(path);
-        whost_engine_free(engine);
-        return WERR_INPUT;
+    g_health.valid = true;
+    if (options->status_fd >= 0) {
+        dprintf(options->status_fd, "ready %s\n",
+                whost_engine_version(engine));
+        close(options->status_fd);
     }
 
     /*
@@ -570,19 +629,11 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
      */
     clients = calloc(WHOST_MAX_CLIENTS, sizeof(*clients));
     if (clients == NULL) {
-        wlog_error("phase=host step=clients errno=%d", errno);
+        wlog_error("phase=worker step=clients errno=%d", errno);
         close(listen_fd);
-        unlink(path);
         whost_engine_free(engine);
         return WERR_INPUT;
     }
-
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = host_signal_handler;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGTERM, &action, NULL);
-    sigaction(SIGINT, &action, NULL);
-
     {
         size_t i;
 
@@ -591,12 +642,10 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
         }
     }
 
-    whost_json_escape(path, escaped_path, sizeof(escaped_path));
-    printf("{\"ready\":true,\"socket\":\"%s\",\"engine\":\"%s\"}\n",
-           escaped_path, whost_engine_version(engine));
-    fflush(stdout);
-    wlog_info("phase=host ready socket=%s engine=%s", path,
-              whost_engine_version(engine));
+    wlog_info("phase=worker ready listen_fd=%d pid=%ld restarts=%ld"
+              " sandbox=%s netns=%s", listen_fd, (long)g_health.pid,
+              g_health.restarts, g_health.sandbox ? "true" : "false",
+              g_health.netns);
 
     while (!g_stop) {
         nfds_t count = 0;
@@ -618,7 +667,7 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
             if (errno == EINTR) {
                 continue;
             }
-            wlog_error("phase=host step=poll errno=%d", errno);
+            wlog_error("phase=worker step=poll errno=%d", errno);
             break;
         }
         if (poll_rc == 0) {
@@ -695,9 +744,8 @@ int whost_run(const char *app, const wmacho *macho, const wsession_api *api,
         }
     }
     close(listen_fd);
-    unlink(path);
     free(clients);
     whost_engine_free(engine);
-    wlog_info("phase=host stopped rc=%d", rc);
+    wlog_info("phase=worker stopped rc=%d", rc);
     return rc;
 }

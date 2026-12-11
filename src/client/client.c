@@ -537,6 +537,69 @@ int wclient_close(wclient *client, uint64_t session, char *error,
     return simple_session_op(client, session, "close", error, error_cap);
 }
 
+int wclient_health(const char *socket_path, bool json_output)
+{
+    wclient *client;
+    char error[256] = "";
+    char netns[128] = "";
+    long long pid = 0;
+    long long uptime_ms = 0;
+    long long restarts = 0;
+    long long inet_probe_errno = 0;
+    int sandbox = 0;
+    int ok = 0;
+    char *line;
+
+    client = wclient_new();
+    if (client == NULL) {
+        return -1;
+    }
+    if (wclient_connect(client, socket_path, error, sizeof(error)) != 0) {
+        fprintf(stderr, "health failed: %s\n", error);
+        wclient_free(client);
+        return -1;
+    }
+    if (send_request(client, "{\"op\":\"health\"}") != 0) {
+        fprintf(stderr, "health failed: write failed\n");
+        wclient_free(client);
+        return -1;
+    }
+    line = read_line(client, error, sizeof(error));
+    if (line == NULL) {
+        fprintf(stderr, "health failed: %s\n", error);
+        wclient_free(client);
+        return -1;
+    }
+    if (json_bool(line, "ok", &ok) != 0 || !ok) {
+        if (json_string(line, "error", error, sizeof(error)) != 0) {
+            snprintf(error, sizeof(error), "health not ok");
+        }
+        fprintf(stderr, "health failed: %s\n", error);
+        if (json_output) {
+            printf("%s\n", line);
+        }
+        wclient_free(client);
+        return -1;
+    }
+    if (json_output) {
+        printf("%s\n", line);
+        wclient_free(client);
+        return 0;
+    }
+    (void)json_number(line, "pid", &pid);
+    (void)json_number(line, "uptime_ms", &uptime_ms);
+    (void)json_number(line, "restarts", &restarts);
+    (void)json_bool(line, "sandbox", &sandbox);
+    (void)json_string(line, "netns", netns, sizeof(netns));
+    (void)json_number(line, "inet_probe_errno", &inet_probe_errno);
+    printf("health ok pid=%lld uptime_ms=%lld restarts=%lld"
+           " sandbox=%s netns=%s inet_probe_errno=%lld\n",
+           pid, uptime_ms, restarts, sandbox ? "true" : "false",
+           netns[0] != '\0' ? netns : "unknown", inet_probe_errno);
+    wclient_free(client);
+    return 0;
+}
+
 static void wclient_escape(char *out, size_t cap, const char *input)
 {
     size_t used = 0;
