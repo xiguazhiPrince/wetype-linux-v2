@@ -689,10 +689,14 @@ if IBus is not None:
                         return True
                 return False
 
-            # 数字 1..9：选对应候选。用 keyval_to_unicode 同时覆盖小键盘。
-            if len(character) == 1 and "1" <= character <= "9":
-                if not self._preedit and not self._candidates:
+            # 数字 1..9：只在有候选时用于选词，否则一律交还应用。
+            # （曾经把 0 和其它数字当拼音送进引擎，导致打数字 0 变成组词，
+            #   实机反馈"输入数字 0 会有问题"。）
+            if len(character) == 1 and character.isdigit():
+                if not self._candidates:
                     return False
+                if character == "0":
+                    return True  # 组合中按 0 无意义，吞掉而不是插进拼音
                 offset = ord(character) - ord("0") - 1
                 page_start = (self._cursor // self._page_size) * self._page_size
                 index = page_start + offset + 1
@@ -716,6 +720,27 @@ if IBus is not None:
             if self._candidates and character == "-":
                 return self._page(-1)
 
+            # 撇号：组合中是拼音分隔符（xi'an → 西安），不能当标点。
+            if character == "'" and (self._preedit or self._candidates):
+                if self._caret < len(self._preedit):
+                    text = self._preedit[: self._caret] + "'" + self._preedit[self._caret :]
+                    return self._apply_text(text, self._caret + 1)
+                if not self._ensure_session():
+                    return False
+                try:
+                    response = self._client.key("'")
+                except (OSError, HostError) as error:
+                    debug("分隔符转发失败，降级: %s", error)
+                    self._drop_session(backoff=True)
+                    self._clear_display()
+                    return False
+                self._preedit = response.get("preedit") or ""
+                self._candidates = candidate_texts(response)
+                self._cursor = 0
+                self._caret = len(self._preedit)
+                self._update_display()
+                return True
+
             # 中文标点：组合中先上屏当前候选，再输出全角标点。
             converted = PUNCTUATION.get(character)
             if converted is not None:
@@ -725,8 +750,10 @@ if IBus is not None:
             if "A" <= character <= "Z":
                 return self._commit_punctuation(character)
 
-            # 其余可打印 ASCII 交给宿主。
-            if not 0x20 <= ord(character) <= 0x7E:
+            # 只有小写字母才是拼音输入。其它可打印字符（数字、|、{ 等）
+            # 一律交还应用——送进引擎会被当成拼音，实机表现为"打数字/符号
+            # 变成组词"。这是同一类 bug 的总收口。
+            if not ("a" <= character <= "z"):
                 return False
             if self._caret < len(self._preedit):
                 # 光标在中间：插入到光标处再整串重打。
